@@ -62,3 +62,4 @@ bundle-retain-command-buffer-handlers-via-_Block_cop.patch
 Android-opt-in-to-GPU-tracing-on-Pixel-10-Pro.patch
 Android-let-the-launcher-control-the-Pixel-GPU-trace.patch
 Android-opt-Pixel-10-Pro-into-submit-pacing-on-reque.patch
+reims-vgpu-support-continuous-progress-pacing-in-dia.patch

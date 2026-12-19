@@ -1,0 +1,37 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: iDroid Diagnostics <diagnostics@example.invalid>
+Date: Sat, 19 Dec 2026 21:31:48 +0900
+Subject: [PATCH] reims-vgpu: support continuous progress pacing in diagnostic
+ mode
+
+The recovery window can expire well before a PowerVR submit crash. Offer bounded pacing from startup while preserving the existing comparison modes.
+
+Upstream-Status: Inappropriate [iDroid diagnostic experiment]
+Signed-off-by: iDroid Diagnostics <diagnostics@example.invalid>
+---
+ crates/reims-vgpu-vulkan/src/rt_platform/device.rs | 6 ++++--
+ 1 file changed, 4 insertions(+), 2 deletions(-)
+
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/device.rs b/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
+index 0e90b794acb919a615bb570575f6e0593d837fea..937e8708e79cdd9a151aa743a8ec7631fa455a57 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
+@@ -5928,7 +5928,9 @@ fn install_pixel_trace(options: &mut rt::DeviceOptions) {
+     }
+ 
+     let pixel = matches_property(c"ro.product.model", b"Pixel 10 Pro");
+-    options.pace_after_oom = pixel && std::env::var_os("IDROID_GPU_PACE").is_some_and(|v| v == "1");
++    let mode = std::env::var_os("IDROID_GPU_PACE");
++    options.pace_after_oom = pixel && mode.as_ref().is_some_and(|v| v == "1");
++    options.pace_continuously = pixel && mode.as_ref().is_some_and(|v| v == "2");
+     if pixel
+         && match std::env::var_os("IDROID_GPU_TRACE") {
+             Some(value) => value == "1",
+@@ -5936,6 +5938,6 @@ fn install_pixel_trace(options: &mut rt::DeviceOptions) {
+         }
+     {
+         rt::install_gpu_trace(write);
+-        write(format_args!("GPU trace enabled pace={}", options.pace_after_oom));
++        write(format_args!("GPU trace enabled pace={}", u8::from(options.pace_after_oom) + 2 * u8::from(options.pace_continuously)));
+     }
+ }

@@ -33,13 +33,18 @@ java = app / "src/dev/idroid/panel"
 for activity in ("SetupActivity.java", "MainActivity.java"):
     edit(java / activity, "UpdateCheck.onLaunch(this);", "// Diagnostic build.")
 
+edit(java / "Gpu.java", "final class Gpu {", '''final class Gpu {
+    static int paceMode(Context c) {
+        if (!"Pixel 10 Pro".equals(android.os.Build.MODEL)) return 0;
+        android.content.SharedPreferences prefs = c.getSharedPreferences("panel", Context.MODE_PRIVATE);
+        int mode = prefs.getInt("gpuPaceMode", prefs.getBoolean("gpuPace", false) ? 1 : 0);
+        return mode >= 0 && mode <= 2 ? mode : 0;
+    }''')
 edit(java / "Gpu.java", "cmd.addAll(hostFlags(home));", '''cmd.addAll(hostFlags(home));
                 boolean trace = "Pixel 10 Pro".equals(android.os.Build.MODEL)
                         && c.getSharedPreferences("panel", Context.MODE_PRIVATE).getBoolean("gpuTrace", false);
-                boolean pace = "Pixel 10 Pro".equals(android.os.Build.MODEL)
-                        && c.getSharedPreferences("panel", Context.MODE_PRIVATE).getBoolean("gpuPace", false);
                 Collections.addAll(cmd, "--env", "IDROID_GPU_TRACE=" + (trace ? "1" : "0"),
-                        "--env", "IDROID_GPU_PACE=" + (pace ? "1" : "0"));''')
+                        "--env", "IDROID_GPU_PACE=" + paceMode(c));''')
 row = "g = group(getString(R.string.settings_developer_diagnostics));"
 edit(java / "SettingsActivity.java", row, row + '''
         if ("Pixel 10 Pro".equals(android.os.Build.MODEL)) {
@@ -47,23 +52,30 @@ edit(java / "SettingsActivity.java", row, row + '''
             ui.switchRow(g, getString(R.string.pixel_gpu_trace), getString(R.string.pixel_gpu_detail),
                     prefs.getBoolean("gpuTrace", false),
                     (button, checked) -> prefs.edit().putBoolean("gpuTrace", checked).apply());
-            ui.switchRow(g, getString(R.string.pixel_gpu_pace), getString(R.string.pixel_gpu_pace_detail),
-                    prefs.getBoolean("gpuPace", false),
-                    (button, checked) -> prefs.edit().putBoolean("gpuPace", checked).apply());
+            String[] modes = getResources().getStringArray(R.array.pixel_gpu_modes);
+            int selectedMode = Gpu.paceMode(this);
+            String modeTitle = getString(R.string.pixel_gpu_pace);
+            row(g, modeTitle, modes[selectedMode], v ->
+                    ui.choose(modeTitle, modes, selectedMode, which -> {
+                        prefs.edit().putInt("gpuPaceMode", which).apply();
+                        render();
+                    }));
+            ui.footer(g, getString(R.string.pixel_gpu_pace_detail));
         }''')
 for suffix, title, detail in [
     ("", "GPU diagnostics", "Takes effect on the next guest boot. Share logs immediately after a failure. Tracing may slow rendering."),
     ("-ja", "GPU診断", "次回のゲスト起動時に反映されます。障害の直後にログを共有してください。記録中は描画が遅くなる場合があります。"),
 ]:
-    pace, explanation = (
-        ("GPU互換モード（試験）", "次回起動から、GPU送信時のメモリ不足後に一時的に送信を抑えます。")
+    pace, standard, stability, explanation = (
+        ("GPU互換モード（試験）", "標準", "安定性優先", "標準はGPUメモリ不足後のみ、安定性優先は起動時から送信の滞留を抑えます。次回のゲスト起動時に反映されます。")
         if suffix == "-ja" else
-        ("GPU compatibility (experimental)", "Temporarily pace submissions after a GPU memory error. Takes effect on next boot.")
+        ("GPU compatibility (experimental)", "Standard", "Stability first", "Standard paces after a GPU memory error. Stability first paces from startup. Applies on next guest boot.")
     )
     (app / f"res/values{suffix}/pixel_gpu.xml").write_text(f"""<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
 <resources>
     <string name="pixel_gpu_trace">{title}</string>
     <string name="pixel_gpu_detail">{detail}</string>
+    <string-array name="pixel_gpu_modes"><item>OFF</item><item>{standard}</item><item>{stability}</item></string-array>
     <string name="pixel_gpu_pace">{pace}</string>
     <string name="pixel_gpu_pace_detail">{explanation}</string>
 </resources>

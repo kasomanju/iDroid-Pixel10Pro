@@ -112,3 +112,4 @@ Forward-scalar-fragment-colors-from-known-struct-mem.patch
 Runtime-trace-Android-submissions-and-pool-retiremen.patch
 Runtime-pace-after-device-OOM-and-trace-heap-budgets.patch
 Runtime-log-progress-changes-and-snapshot-completion.patch
+metal2vulkan-support-continuous-progress-pacing-in-d.patch
