@@ -1,0 +1,66 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: iDroid Diagnostics <diagnostics@example.invalid>
+Date: Sat, 19 Dec 2026 16:47:13 +0900
+Subject: [PATCH] Android: opt in to GPU tracing on Pixel 10 Pro
+
+Correlate driver faults on submit and reset with timeline progress and
+pipeline errors without changing queue ordering.
+Set debug.idroid.gpu to 1 before launching the host and capture the iDroidGPU logcat tag. Set it to 0 and restart to disable tracing.
+
+Signed-off-by: iDroid Diagnostics <diagnostics@example.invalid>
+
+Upstream-Status: Inappropriate [iDroid Android crash diagnostics]
+---
+ .../src/rt_platform/device.rs                 | 35 +++++++++++++++++++
+ 1 file changed, 35 insertions(+)
+
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/device.rs b/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
+index 1c8a4e667580b1aa91d49b1d470aab889920eeaa..24b203497aa595f5c737a45625fd448ff1fa99c7 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
+@@ -2632,6 +2632,8 @@ pub fn open(page_size: u64, host_memory_limit: Option<u64>) -> Result<RtObj<RtDe
+     // the VM's device alone holds the guest's memory, so `shared_options`, which the stage
+     // helper's device takes too, leaves it out.
+     options.host_memory_limit = host_memory_limit;
++    #[cfg(target_os = "android")]
++    install_pixel_trace();
+     let device = rt::Device::new(physical, options)?;
+     // Where it binds no several dma-bufs behind one buffer, a view more than one holds is mapped
+     // from its files from the first (`buffer`'s docs, "Pages no pin takes").
+@@ -5899,3 +5901,36 @@ mod tests {
+         assert_eq!((level.bytes_per_row, level.aligned_height), (256, 32));
+     }
+ }
++
++/// Read once at device startup. Logcat supplies the process, thread and time.
++#[cfg(target_os = "android")]
++fn install_pixel_trace() {
++    fn matches_property(key: &std::ffi::CStr, expected: &[u8]) -> bool {
++        let mut value = [0u8; libc::PROP_VALUE_MAX as usize];
++        // SAFETY: key is terminated and value holds a full Android property.
++        let len = unsafe { libc::__system_property_get(key.as_ptr(), value.as_mut_ptr().cast()) };
++        value.get(..len as usize) == Some(expected)
++    }
++
++    fn write(args: std::fmt::Arguments<'_>) {
++        #[link(name = "log")]
++        unsafe extern "C" {
++            fn __android_log_write(
++                priority: i32,
++                tag: *const libc::c_char,
++                text: *const libc::c_char,
++            ) -> i32;
++        }
++        if let Ok(line) = std::ffi::CString::new(args.to_string()) {
++            // SAFETY: both terminated strings live through the call.
++            unsafe { __android_log_write(4, c"iDroidGPU".as_ptr(), line.as_ptr()) };
++        }
++    }
++
++    if matches_property(c"ro.product.model", b"Pixel 10 Pro")
++        && matches_property(c"debug.idroid.gpu", b"1")
++    {
++        rt::install_gpu_trace(write);
++        write(format_args!("GPU trace enabled"));
++    }
++}

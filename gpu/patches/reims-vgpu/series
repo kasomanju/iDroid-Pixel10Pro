@@ -59,3 +59,5 @@ test-distinguish-the-supported-viewport-transform-fr.patch
 bundle-store-y-inverted-colour-attachments-bottom-up.patch
 bundle-resolve-OpenGL-ES-s-multisampled-drawables-la.patch
 bundle-retain-command-buffer-handlers-via-_Block_cop.patch
+Android-opt-in-to-GPU-tracing-on-Pixel-10-Pro.patch
+Android-let-the-launcher-control-the-Pixel-GPU-trace.patch

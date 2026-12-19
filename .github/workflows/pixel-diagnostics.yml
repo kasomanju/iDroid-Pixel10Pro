@@ -1,0 +1,175 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+name: Pixel 10 Pro GPU diagnostics
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  RVG_COMMITTED_METALLIBS: 1
+  XCODE_VERSION: "27.2"
+  BUILD_TOOLS: "37.0.0"
+  NDK_VERSION: 29.0.14206865
+
+jobs:
+  ios:
+    if: >-
+      github.event.repository.visibility == 'public' && github.repository != 'tiann/iDroid'
+      && github.actor == github.repository_owner
+      && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    runs-on: xcode-27
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Check installed Apple SDKs
+        run: |
+          export DEVELOPER_DIR="/Applications/Xcode_${XCODE_VERSION}.app/Contents/Developer"
+          test -d "$DEVELOPER_DIR"
+          echo "DEVELOPER_DIR=$DEVELOPER_DIR" >> "$GITHUB_ENV"
+          xcodebuild -version
+          for sdk in iphoneos watchos macosx; do xcrun --sdk "$sdk" --show-sdk-version; done
+      - name: Camera provider, speaker driver, IPA installer, DNS bridge and location daemon
+        run: |
+          scripts/build-camera.sh
+          scripts/build-audio.sh
+          scripts/build-gamepad.sh
+          scripts/build-installer.sh
+          scripts/build-dns.sh
+          scripts/build-location.sh
+      - name: Metal bundles
+        run: |
+          scripts/gpu-sources.sh reims-vgpu
+          JOBS=$(sysctl -n hw.ncpu) scripts/build-gpu.sh bundle
+
+      # One archive, which keeps the files' modes as they are: an artifact's files lose them.
+      - name: Pack
+        run: |
+          mkdir -p build/ios
+          tar -cf build/ios/ios.tar -C build camera guest-audio guest-audio-mac guest-gamepad guest-installer guest-dns \
+            guest-location \
+            gpu/bundle/reims-graphics.bundle gpu/bundle-watch/reims-graphics.bundle \
+            gpu/bundle-mac/reims-graphics.bundle
+          ls -l build/ios
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ios
+          path: build/ios/ios.tar
+          retention-days: 1
+          if-no-files-found: error
+
+  android:
+    needs: ios
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '21'
+      - name: Toolchains
+        run: |
+          SDKMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          NDK="$ANDROID_HOME/ndk/$NDK_VERSION"
+          [ -d "$NDK" ] || yes | "$SDKMANAGER" "ndk;$NDK_VERSION" >/dev/null
+          test -d "$NDK"
+          echo "ANDROID_NDK=$NDK" >> "$GITHUB_ENV"
+          JAR="$ANDROID_HOME/platforms/android-37.0/android.jar"
+          [ -f "$JAR" ] || yes | "$SDKMANAGER" "platforms;android-37.0" >/dev/null
+          test -f "$JAR"
+          BT="$ANDROID_HOME/build-tools/$BUILD_TOOLS"
+          [ -x "$BT/apksigner" ] || yes | "$SDKMANAGER" "build-tools;$BUILD_TOOLS" >/dev/null
+          test -x "$BT/apksigner"
+          echo "BT=$BT" >> "$GITHUB_ENV"
+          java -version
+          javac -version
+          command -v ninja >/dev/null || { sudo apt-get update -q && sudo apt-get install -y -q ninja-build; }
+
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: tools/fwprep/go.mod
+          cache: false
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: ios
+          path: build/ios
+      - name: Build runtime and GPU components
+        run: |
+          tar -xf build/ios/ios.tar -C build
+          scripts/gpu-sources.sh reims-vgpu metal2vulkan
+          (cd work/src/reims-vgpu && rustup toolchain install && rustup target add aarch64-linux-android && rustc -V && cargo -V)
+          scripts/build.sh
+          scripts/build-gpu.sh lib host
+      - name: Turnip, PanVK and libadrenotools (gpu-host --driver)
+        run: |
+          scripts/gpu-sources.sh libadrenotools mesa panvk
+          sudo apt-get update -q
+          sudo apt-get install -y -q bison flex glslang-tools pkg-config patch spirv-tools \
+            clang-20 llvm-20-dev libclang-20-dev libclc-20-dev libllvmspirvlib-20-dev
+          # Meson looks for llvm-config by its unversioned name first: pin the one LLVM 20
+          # installation so clang, LLVM, libclc and the SPIR-V translator are one version.
+          LLVM_CONFIG="$(command -v llvm-config-20 || echo /usr/lib/llvm-20/bin/llvm-config)"
+          test -x "$LLVM_CONFIG"
+          sudo ln -sf "$LLVM_CONFIG" /usr/local/bin/llvm-config
+          # Ubuntu's Meson is older than the one Mesa's meson.build asks for.
+          python3 -m pip install --user --break-system-packages meson mako packaging pyyaml
+          PATH="$HOME/.local/bin:$PATH" scripts/build-gpu.sh driver
+
+      - name: Save unstripped Android GPU binaries
+        run: |
+          mkdir -p build/symbols
+          cp build/gpu/host/bin/gpu-host build/symbols/libgpuhost.so
+          cp build/gpu/host/lib/libreims_vgpu.so build/symbols/
+          cp build/gpu/host/bin/reims-vgpu-compile build/symbols/libreims_vgpu_compile.so
+          for f in build/symbols/*.so; do
+            readelf -SW "$f" | grep -F .debug_info
+          done
+          echo "$GITHUB_SHA" > build/symbols/revision.txt
+      - name: Package and verify with a disposable diagnostic key
+        run: |
+          python3 scripts/prepare-pixel-apk.py
+          VERSION_NAME="pixel-${GITHUB_RUN_NUMBER}-${GITHUB_SHA:0:8}" sh build/pixel-apk.sh | tee build/pixel-apk.log
+          if grep '^build-apk.sh: no' build/pixel-apk.log; then exit 1; fi
+          APK=build/pixel-apk/iDroid-Pixel10Pro-Diagnostics.apk
+          mv build/pixel-apk/idroid.apk "$APK"
+          "$BT/apksigner" verify --verbose "$APK"
+          "$BT/aapt2" dump badging "$APK" > build/badging.txt
+          grep "^package: name='dev.idroid.trace'" build/badging.txt
+          grep -F "application-label:'iDroid GPU Diagnostics'" build/badging.txt
+          unzip -Z1 "$APK" > build/entries.txt
+          grep '^assets/gpu/reims-graphics.bundle/' build/entries.txt
+          for lib in libgpuhost libreims_vgpu libreims_vgpu_compile libikernel libfwprep libidroid_vulkan libvulkan_freedreno libvulkan_panfrost; do
+            grep -Fx "lib/arm64-v8a/$lib.so" build/entries.txt
+          done
+          STRIP=$(echo "$ANDROID_NDK"/toolchains/llvm/prebuilt/*/bin/llvm-strip)
+          for f in build/symbols/*.so; do
+            "$STRIP" -o build/check.so "$f"
+            unzip -p "$APK" "lib/arm64-v8a/${f##*/}" | cmp - build/check.so
+          done
+          if grep -Ei '\.(jks|keystore|p12|pfx|pem|key)$' build/entries.txt; then exit 1; fi
+          (cd build/pixel-apk && sha256sum "${APK##*/}") > build/symbols/apk.sha256
+      - uses: actions/upload-artifact@v7
+        with:
+          name: Pixel10Pro-APK
+          path: build/pixel-apk/iDroid-Pixel10Pro-Diagnostics.apk
+          retention-days: 1
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v7
+        with:
+          name: Pixel10Pro-symbols
+          path: |
+            build/symbols/libgpuhost.so
+            build/symbols/libreims_vgpu.so
+            build/symbols/libreims_vgpu_compile.so
+            build/symbols/revision.txt
+            build/symbols/apk.sha256
+          retention-days: 1
+          if-no-files-found: error

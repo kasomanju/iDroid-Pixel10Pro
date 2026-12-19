@@ -1,0 +1,29 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: iDroid Diagnostics <diagnostics@example.invalid>
+Date: Sat, 19 Dec 2026 16:56:17 +0900
+Subject: [PATCH] Android: let the launcher control the Pixel GPU trace
+
+Explicit off must override a stale debug property. Keep the property fallback for standalone boots.
+
+Upstream-Status: Inappropriate [iDroid launcher]
+Signed-off-by: iDroid Diagnostics <diagnostics@example.invalid>
+---
+ crates/reims-vgpu-vulkan/src/rt_platform/device.rs | 5 ++++-
+ 1 file changed, 4 insertions(+), 1 deletion(-)
+
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/device.rs b/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
+index 24b203497aa595f5c737a45625fd448ff1fa99c7..e49db80babd1fa82504a9243f9fcc1a976f892f3 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
+@@ -5928,7 +5928,10 @@ fn install_pixel_trace() {
+     }
+ 
+     if matches_property(c"ro.product.model", b"Pixel 10 Pro")
+-        && matches_property(c"debug.idroid.gpu", b"1")
++        && match std::env::var_os("IDROID_GPU_TRACE") {
++            Some(value) => value == "1",
++            None => matches_property(c"debug.idroid.gpu", b"1"),
++        }
+     {
+         rt::install_gpu_trace(write);
+         write(format_args!("GPU trace enabled"));
