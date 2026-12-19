@@ -1,0 +1,169 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: iDroid Diagnostics <diagnostics@example.invalid>
+Date: Sat, 19 Dec 2026 20:27:53 +0900
+Subject: [PATCH] Runtime: pace after device OOM and trace heap budgets
+
+Queue submit retries can fail in pairs even after reclamation. Under the opt-in, reduce backlog for the next 64 progress values with an advisory wait capped at 8 ms per batch outside the queue lock. Keep retirement and withdrawal independent of that wait.
+
+Upstream-Status: Inappropriate [iDroid diagnostic experiment]
+Signed-off-by: iDroid Diagnostics <diagnostics@example.invalid>
+---
+ crates/metal2vulkan-runtime/src/device.rs |  9 +++
+ crates/metal2vulkan-runtime/src/submit.rs | 77 ++++++++++++++++++++++-
+ 2 files changed, 83 insertions(+), 3 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-runtime/src/device.rs
+index 5eb6f5fb46698126549ffdba446ec840af6d0d4d..8cbeae9780a147404592948d576f02fd04c1eac8 100644
+--- a/crates/metal2vulkan-runtime/src/device.rs
++++ b/crates/metal2vulkan-runtime/src/device.rs
+@@ -686,6 +686,9 @@ const HALTED_LATE: u8 = 3;
+ #[non_exhaustive]
+ #[derive(Clone, Default)]
+ pub struct DeviceOptions {
++    /// Temporarily pace subsequent submissions after a device-memory submit failure.
++    #[cfg(target_os = "android")]
++    pub pace_after_oom: bool,
+     /// The consumer's hooks around each allocation of the pool: its map before any of its blocks
+     /// goes out, and its unmap before the allocation is freed. `None` where the consumer keeps no
+     /// mapping of its own.
+@@ -1266,6 +1269,12 @@ impl Device {
+             .fold(0, |bits, (index, _)| bits | 1 << index);
+ 
+         let work = Work::new();
++        #[cfg(target_os = "android")]
++        let work = {
++            let mut work = work;
++            work.pace_until = options.pace_after_oom.then(|| std::sync::atomic::AtomicU64::new(0));
++            work
++        };
+         let alignment = memory::buffer_alignment(&device);
+         let pool = Pool::new(
+             options.block_mappings,
+diff --git a/crates/metal2vulkan-runtime/src/submit.rs b/crates/metal2vulkan-runtime/src/submit.rs
+index c868d5a80d7beb3b4e4fdc1d4a081e71b21d27b6..089f603b67de775842bec1eb766159e9f1709331 100644
+--- a/crates/metal2vulkan-runtime/src/submit.rs
++++ b/crates/metal2vulkan-runtime/src/submit.rs
+@@ -214,6 +214,10 @@ pub(crate) mod waits {
+ 
+ /// The submit side: the FIFOs and the upload, and the submit thread's wake-up.
+ pub(crate) struct Work {
++    #[cfg(target_os = "android")]
++    pub(crate) pace_until: Option<AtomicU64>,
++    #[cfg(target_os = "android")]
++    has_budget: std::sync::OnceLock<bool>,
+     /// The work lock. Lock order: the work lock, then the staging lock ([`Work::staging`]); no
+     /// call takes the work lock while it holds the staging lock.
+     state: Mutex<WorkState>,
+@@ -1074,6 +1078,10 @@ enum Step {
+ impl Work {
+     pub(crate) fn new() -> Work {
+         Work {
++            #[cfg(target_os = "android")]
++            pace_until: None,
++            #[cfg(target_os = "android")]
++            has_budget: std::sync::OnceLock::new(),
+             state: Mutex::new(WorkState {
+                 fifos: Vec::new(),
+                 queues: Vec::new(),
+@@ -4028,6 +4036,21 @@ fn submit(
+     #[cfg(any(target_os = "linux", target_os = "android"))]
+     let mut sync_fd = None;
+     if ok.is_ok() {
++        #[cfg(target_os = "android")]
++        if let Some(until) = &core.work.pace_until {
++            // One submitted batch may remain ahead. Never wait for a future signal,
++            // hold the queue lock, or turn an advisory timeout into a completion.
++            let target = earlier.saturating_sub(1);
++            if value <= until.load(Ordering::Relaxed) && target > core.done.completed() {
++                let deadline = std::time::Instant::now() + std::time::Duration::from_millis(8);
++                let ready = core.wait_progress(target, Some(deadline));
++                gpu_trace!("pace value={value} target={target} timeout={}", !ready);
++            }
++        }
++        #[cfg(target_os = "android")]
++        if value % 128 == 0 {
++            trace_memory(core, value, "sample");
++        }
+         // The host's writes to the Shared memory its command buffers and copy-ins reach are the
+         // GPU's before it runs, where the Shared type is not host-coherent (`crate::coherence`).
+         // One command buffer and no copy-in flushes its own ranges, merged at its commit.
+@@ -4086,9 +4109,18 @@ fn submit(
+         match calls(core, &queue, &parts, 0) {
+             Ok(used) => sync_used = used,
+             Err((_, err)) if !err.short_of_memory() => ok = Err(lost(err)),
+-            Err((from, _)) => {
++            Err((from, _failure)) => {
+                 core.counters.count(Metric::SubmitRetries);
+                 drop(queue);
++                #[cfg(target_os = "android")]
++                {
++                    if matches!(_failure, CallError::Submit(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY, _)) {
++                        if let Some(until) = &core.work.pace_until {
++                            until.store(value.saturating_add(64), Ordering::Relaxed);
++                        }
++                    }
++                    trace_memory(core, value, "oom");
++                }
+                 // The work before the part: the highest progress value the parts before it
+                 // signal, else the submission's before this one. A wait that fails, at a loss,
+                 // goes on to the retry, which answers for it; so does an ask of the block-maker
+@@ -4100,14 +4132,18 @@ fn submit(
+                     .map(|signal| signal.value)
+                     .max()
+                     .unwrap_or(earlier);
+-                let _ = core.done.wait(core, before);
+-                (core.pool).free_idle_now(std::time::Instant::now() + complete::LOSS_POLL);
++                let _wait = core.done.wait(core, before);
++                let _reclaimed = core.pool.free_idle_now(std::time::Instant::now() + complete::LOSS_POLL);
++                gpu_trace!("retry value={value} before={before} waited={} reclaim_pass={_reclaimed}", _wait.is_ok());
++                #[cfg(target_os = "android")]
++                trace_memory(core, value, "retry");
+                 queue = lock(&core.queue);
+                 match calls(core, &queue, &parts, from) {
+                     Ok(used) => sync_used = used,
+                     Err((_, err)) if !err.short_of_memory() => ok = Err(lost(err)),
+                     Err((from, _)) => {
+                         drop(queue);
++                        gpu_trace!("withdraw value={value} from={from}");
+                         withdrew = true;
+                         let mut settles = Vec::new();
+                         match withdraw(core, &mut parts[from..], &mut settles) {
+@@ -4483,3 +4519,38 @@ impl Upload {
+         (read, recycle)
+     }
+ }
++
++/// Sample outside the queue lock. Heap usage is a driver estimate, not a pool counter.
++#[cfg(target_os = "android")]
++fn trace_memory(core: &Core, value: u64, phase: &str) {
++    if crate::GPU_TRACE.get().is_none() {
++        return;
++    }
++    let live = |g| core.counters.live(g);
++    gpu_trace!(
++        "memory {phase} value={value} completed={} shared={} private={} idle_shared={} idle_private={} staging={}",
++        core.done.completed(), live(Gauge::SharedAllocationBytes), live(Gauge::PrivateAllocationBytes),
++        live(Gauge::SharedIdleBytes), live(Gauge::PrivateIdleBytes), live(Gauge::StagingBytes)
++    );
++    let instance = core.instance.vk();
++    let supported = core.work.has_budget.get_or_init(|| {
++        // SAFETY: physical belongs to this live instance.
++        unsafe { instance.enumerate_device_extension_properties(core.physical) }
++            .is_ok_and(|extensions| extensions.iter().any(|e| {
++                e.extension_name_as_c_str() == Ok(ash::ext::memory_budget::NAME)
++            }))
++    });
++    if !supported {
++        gpu_trace!("budget unavailable value={value}");
++        return;
++    }
++    let mut budget = vk::PhysicalDeviceMemoryBudgetPropertiesEXT::default();
++    let mut props = vk::PhysicalDeviceMemoryProperties2::default().push_next(&mut budget);
++    // SAFETY: the device advertises the extension and both outputs live through the query.
++    unsafe { instance.get_physical_device_memory_properties2(core.physical, &mut props) };
++    let heaps = props.memory_properties.memory_heap_count as usize;
++    for i in 0..heaps {
++        gpu_trace!("heap {phase} value={value} index={i} usage={} budget={}",
++            budget.heap_usage[i], budget.heap_budget[i]);
++    }
++}

@@ -36,7 +36,10 @@ for activity in ("SetupActivity.java", "MainActivity.java"):
 edit(java / "Gpu.java", "cmd.addAll(hostFlags(home));", '''cmd.addAll(hostFlags(home));
                 boolean trace = "Pixel 10 Pro".equals(android.os.Build.MODEL)
                         && c.getSharedPreferences("panel", Context.MODE_PRIVATE).getBoolean("gpuTrace", false);
-                Collections.addAll(cmd, "--env", "IDROID_GPU_TRACE=" + (trace ? "1" : "0"));''')
+                boolean pace = "Pixel 10 Pro".equals(android.os.Build.MODEL)
+                        && c.getSharedPreferences("panel", Context.MODE_PRIVATE).getBoolean("gpuPace", false);
+                Collections.addAll(cmd, "--env", "IDROID_GPU_TRACE=" + (trace ? "1" : "0"),
+                        "--env", "IDROID_GPU_PACE=" + (pace ? "1" : "0"));''')
 row = "g = group(getString(R.string.settings_developer_diagnostics));"
 edit(java / "SettingsActivity.java", row, row + '''
         if ("Pixel 10 Pro".equals(android.os.Build.MODEL)) {
@@ -44,15 +47,25 @@ edit(java / "SettingsActivity.java", row, row + '''
             ui.switchRow(g, getString(R.string.pixel_gpu_trace), getString(R.string.pixel_gpu_detail),
                     prefs.getBoolean("gpuTrace", false),
                     (button, checked) -> prefs.edit().putBoolean("gpuTrace", checked).apply());
+            ui.switchRow(g, getString(R.string.pixel_gpu_pace), getString(R.string.pixel_gpu_pace_detail),
+                    prefs.getBoolean("gpuPace", false),
+                    (button, checked) -> prefs.edit().putBoolean("gpuPace", checked).apply());
         }''')
 for suffix, title, detail in [
     ("", "GPU diagnostics", "Takes effect on the next guest boot. Share logs immediately after a failure. Tracing may slow rendering."),
     ("-ja", "GPU診断", "次回のゲスト起動時に反映されます。障害の直後にログを共有してください。記録中は描画が遅くなる場合があります。"),
 ]:
+    pace, explanation = (
+        ("GPU互換モード（試験）", "次回起動から、GPU送信時のメモリ不足後に一時的に送信を抑えます。")
+        if suffix == "-ja" else
+        ("GPU compatibility (experimental)", "Temporarily pace submissions after a GPU memory error. Takes effect on next boot.")
+    )
     (app / f"res/values{suffix}/pixel_gpu.xml").write_text(f"""<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
 <resources>
     <string name="pixel_gpu_trace">{title}</string>
     <string name="pixel_gpu_detail">{detail}</string>
+    <string name="pixel_gpu_pace">{pace}</string>
+    <string name="pixel_gpu_pace_detail">{explanation}</string>
 </resources>
 """)
 

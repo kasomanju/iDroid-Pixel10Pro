@@ -1,0 +1,53 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: iDroid Diagnostics <diagnostics@example.invalid>
+Date: Sat, 19 Dec 2026 20:27:53 +0900
+Subject: [PATCH] Android: opt Pixel 10 Pro into submit pacing on request
+
+Let the launcher select post-OOM pacing independently of GPU tracing. Leave every other model and unconfigured launch unchanged.
+
+Upstream-Status: Inappropriate [iDroid diagnostic experiment]
+Signed-off-by: iDroid Diagnostics <diagnostics@example.invalid>
+---
+ crates/reims-vgpu-vulkan/src/rt_platform/device.rs | 10 ++++++----
+ 1 file changed, 6 insertions(+), 4 deletions(-)
+
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/device.rs b/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
+index e49db80babd1fa82504a9243f9fcc1a976f892f3..0e90b794acb919a615bb570575f6e0593d837fea 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
+@@ -2633,7 +2633,7 @@ pub fn open(page_size: u64, host_memory_limit: Option<u64>) -> Result<RtObj<RtDe
+     // helper's device takes too, leaves it out.
+     options.host_memory_limit = host_memory_limit;
+     #[cfg(target_os = "android")]
+-    install_pixel_trace();
++    install_pixel_trace(&mut options);
+     let device = rt::Device::new(physical, options)?;
+     // Where it binds no several dma-bufs behind one buffer, a view more than one holds is mapped
+     // from its files from the first (`buffer`'s docs, "Pages no pin takes").
+@@ -5904,7 +5904,7 @@ mod tests {
+ 
+ /// Read once at device startup. Logcat supplies the process, thread and time.
+ #[cfg(target_os = "android")]
+-fn install_pixel_trace() {
++fn install_pixel_trace(options: &mut rt::DeviceOptions) {
+     fn matches_property(key: &std::ffi::CStr, expected: &[u8]) -> bool {
+         let mut value = [0u8; libc::PROP_VALUE_MAX as usize];
+         // SAFETY: key is terminated and value holds a full Android property.
+@@ -5927,13 +5927,15 @@ fn install_pixel_trace() {
+         }
+     }
+ 
+-    if matches_property(c"ro.product.model", b"Pixel 10 Pro")
++    let pixel = matches_property(c"ro.product.model", b"Pixel 10 Pro");
++    options.pace_after_oom = pixel && std::env::var_os("IDROID_GPU_PACE").is_some_and(|v| v == "1");
++    if pixel
+         && match std::env::var_os("IDROID_GPU_TRACE") {
+             Some(value) => value == "1",
+             None => matches_property(c"debug.idroid.gpu", b"1"),
+         }
+     {
+         rt::install_gpu_trace(write);
+-        write(format_args!("GPU trace enabled"));
++        write(format_args!("GPU trace enabled pace={}", options.pace_after_oom));
+     }
+ }

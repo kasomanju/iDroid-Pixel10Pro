@@ -1,0 +1,51 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: iDroid Diagnostics <diagnostics@example.invalid>
+Date: Sat, 19 Dec 2026 20:28:46 +0900
+Subject: [PATCH] Runtime: log progress changes and snapshot completion at pool
+ reset
+
+Repeated polls of an unchanged timeline flood the trace before a fault. Record advances only, and include the last observed progress at each reset.
+
+Upstream-Status: Inappropriate [iDroid Android diagnostics]
+Signed-off-by: iDroid Diagnostics <diagnostics@example.invalid>
+---
+ crates/metal2vulkan-runtime/src/complete.rs | 7 +++++--
+ crates/metal2vulkan-runtime/src/record.rs   | 5 +++--
+ 2 files changed, 8 insertions(+), 4 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/complete.rs b/crates/metal2vulkan-runtime/src/complete.rs
+index 96d616b0dd03430bc0a56570c47fd21524be2698..465c3ea758febba1623eaab106ea2ef28080e70f 100644
+--- a/crates/metal2vulkan-runtime/src/complete.rs
++++ b/crates/metal2vulkan-runtime/src/complete.rs
+@@ -1146,8 +1146,11 @@ pub(crate) fn run(core: Arc<Core>) {
+                         seen_at = Some(seen);
+                         behind = None;
+                         // Before the submit thread's mark is read (`Work::completed`).
+-                        gpu_trace!("complete semaphore={:?} reached={reached}", done.progress);
+-                        done.completed.fetch_max(reached, Ordering::SeqCst);
++                        let _previous = done.completed.fetch_max(reached, Ordering::SeqCst);
++                        #[cfg(target_os = "android")]
++                        if reached > _previous {
++                            gpu_trace!("complete semaphore={:?} reached={reached}", done.progress);
++                        }
+                         let before = retire.len();
+                         while state
+                             .flight
+diff --git a/crates/metal2vulkan-runtime/src/record.rs b/crates/metal2vulkan-runtime/src/record.rs
+index 92305951db58224bd935cd4dab827b623763cbb9..71de03e026f9c69287611651e63adb0ddc9c7bed 100644
+--- a/crates/metal2vulkan-runtime/src/record.rs
++++ b/crates/metal2vulkan-runtime/src/record.rs
+@@ -418,10 +418,11 @@ impl Recorders {
+             false => vk::CommandPoolResetFlags::RELEASE_RESOURCES,
+         };
+         gpu_trace!(
+-            "reset begin pool={:?} used={} cmds={:?} warm={warm}",
++            "reset begin pool={:?} used={} cmds={:?} warm={warm} completed={}",
+             recorder.pool,
+             recorder.used,
+-            recorder.buffers.get(..recorder.used)
++            recorder.buffers.get(..recorder.used),
++            core.done.completed()
+         );
+         // SAFETY: no command buffer of the pool is pending. A failed reset (a lost device) leaves
+         // the pool to be destroyed.

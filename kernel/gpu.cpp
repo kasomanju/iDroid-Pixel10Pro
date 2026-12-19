@@ -272,20 +272,43 @@ void note_call(uint32_t selector, int32_t result, uint64_t now_us, uint64_t us) 
        report.submits_us / 1e3, getpid(), report.longest_selector, (unsigned long long)report.failed);
 }
 
+// A client and its mapped blocks belong to the original handshake peer. A
+// listener at the same address cannot restore them. Only latch a proven exit
+// after refusal, never a transient connect error, EPERM or an invalid pidfd.
+std::atomic<bool> host_exited{false};
+
+bool handshake_peer_exited() {
+  if (g_host_pid <= 0) return false;
+  if (g_host_pidfd < 0) return kill(g_host_pid, 0) < 0 && errno == ESRCH;
+  pollfd peer{g_host_pidfd, POLLIN, 0};
+  return poll(&peer, 1, 0) == 1 && (peer.revents & POLLIN);
+}
+
 bool connect_host(int fd) {
   sockaddr_un addr{};
   addr.sun_family = AF_UNIX;
   const size_t len = g_host.size();
   memcpy(addr.sun_path, g_host.data(), len);
   if (g_host[0] == '@') addr.sun_path[0] = 0;  // the abstract namespace
-  return connect(fd, reinterpret_cast<sockaddr*>(&addr),
-                 static_cast<socklen_t>(offsetof(sockaddr_un, sun_path) + len)) == 0;
+  if (connect(fd, reinterpret_cast<sockaddr*>(&addr),
+              static_cast<socklen_t>(offsetof(sockaddr_un, sun_path) + len)) == 0) return true;
+  const int error = errno;
+  if (error == ECONNREFUSED && handshake_peer_exited() && !host_exited.exchange(true))
+    logf("ikernel: GPU host exited, stopping reconnects for this client");
+  errno = error;
+  return false;
 }
 
 int dial() {
+  if (host_exited.load()) {
+    errno = ECONNREFUSED;
+    return -1;
+  }
   int fd = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
   if (fd >= 0 && !connect_host(fd)) {
+    const int error = errno;
     ::close(fd);
+    errno = error;
     return -1;
   }
   return fd;
@@ -374,7 +397,7 @@ int take_connection(uint32_t* generation, bool require_open = false) {
   }
   const int fd = dial();
   if (fd < 0) {
-    logf("ikernel: the GPU's host at %s is gone (errno %d)", g_host.c_str(), errno);
+    if (!host_exited.load()) logf("ikernel: the GPU's host at %s is gone (errno %d)", g_host.c_str(), errno);
     return -1;
   }
   {
@@ -504,6 +527,7 @@ int prefer_private(int fd) {
 }
 
 int take_plain() {
+  if (host_exited.load()) return -1;
   int fd;
   {
     std::lock_guard<std::mutex> hold(g_plain_lock);
@@ -662,6 +686,7 @@ bool use_record(const char* host_path) {
 }
 
 bool use_host(const char* socket_path) {
+  host_exited.store(false);
   g_host = socket_path;
   if (g_host.empty() || g_host.size() >= sizeof(sockaddr_un{}.sun_path)) {
     logf("ikernel: --gpu %s: not a socket's name", socket_path);
