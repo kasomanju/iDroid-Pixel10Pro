@@ -1,0 +1,72 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: iDroid Diagnostics <diagnostics@example.invalid>
+Date: Sun, 20 Dec 2026 17:10:28 +0900
+Subject: [PATCH] Android: select Pixel OOM or pipeline experiment and compact
+ tracing
+
+Record timestamped fallback memory counters and failures in host history even without a device budget.
+
+Upstream-Status: Inappropriate [iDroid diagnostic experiments]
+Signed-off-by: iDroid Diagnostics <diagnostics@example.invalid>
+---
+ .../src/rt_platform/device.rs                 | 21 +++++++++++++++++--
+ 1 file changed, 19 insertions(+), 2 deletions(-)
+
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/device.rs b/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
+index 1fcbdbe258cf68fde1574e35817db3e0ca8e4fc6..9ecd5d72de4a1ec6ef413e3b89c1f3634b3e51c6 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
+@@ -5912,6 +5912,8 @@ fn install_pixel_trace(options: &mut rt::DeviceOptions) {
+         value.get(..len as usize) == Some(expected)
+     }
+ 
++    static COMPACT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
++
+     fn write(args: std::fmt::Arguments<'_>) {
+         #[link(name = "log")]
+         unsafe extern "C" {
+@@ -5942,12 +5944,19 @@ fn install_pixel_trace(options: &mut rt::DeviceOptions) {
+             }
+         }
+         // stderr goes to gpu-host.log independently of Android's short logcat ring.
++        let compact = COMPACT.load(Relaxed);
+         if line.starts_with("GPU trace") || line.starts_with("memory ")
++            || line.starts_with("pipeline cached ") || line.starts_with("bypass ") || line.starts_with("sync fd export failed")
++            || line.starts_with("budget ") || line.starts_with("resources ") || line.starts_with("heap ")
+             || line.starts_with("withdraw ") || line.starts_with("retry ")
+             || line.contains("result=Err(") && !line.contains("TIMEOUT")
+         {
+             use std::io::Write;
+-            let _ = writeln!(std::io::stderr(), "pixel-history {line}");
++            let ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
++                .unwrap_or_default().as_millis();
++            let _ = writeln!(std::io::stderr(), "pixel-history {line} unix_ms={ms}");
++        } else if compact {
++            return;
+         }
+         if let Ok(line) = std::ffi::CString::new(line) {
+             // SAFETY: both terminated strings live through the call.
+@@ -5960,6 +5969,11 @@ fn install_pixel_trace(options: &mut rt::DeviceOptions) {
+         (true, Ok("1")) => 1,
+         (true, Ok("2")) => 2,
+         (true, Ok("3")) => 3,
++        (true, Ok("4")) => 4,
++        (true, Ok("5")) => {
++            rt::cache_graphics_refusals();
++            5
++        }
+         _ => 0,
+     };
+     let mode = std::env::var_os("IDROID_GPU_PACE");
+@@ -5971,7 +5985,10 @@ fn install_pixel_trace(options: &mut rt::DeviceOptions) {
+             None => matches_property(c"debug.idroid.gpu", b"1"),
+         }
+     {
++        let compact = std::env::var_os("IDROID_GPU_SUMMARY").is_some_and(|v| v == "1");
++        COMPACT.store(compact, std::sync::atomic::Ordering::Relaxed);
++        if compact { rt::summary_trace(); }
+         rt::install_gpu_trace(write);
+-        write(format_args!("GPU trace enabled experiment={} pace={}", options.submit_experiment, u8::from(options.pace_after_oom) + 2 * u8::from(options.pace_continuously)));
++        write(format_args!("GPU trace enabled compact={compact} experiment={} pace={}", options.submit_experiment, u8::from(options.pace_after_oom) + 2 * u8::from(options.pace_continuously)));
+     }
+ }

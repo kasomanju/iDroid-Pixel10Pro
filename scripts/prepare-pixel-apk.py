@@ -45,7 +45,7 @@ edit(java / "Gpu.java", "final class Gpu {", '''final class Gpu {
     static int experiment(Context c) {
         if (!"Pixel 10 Pro".equals(android.os.Build.MODEL)) return 0;
         int mode = c.getSharedPreferences("panel", Context.MODE_PRIVATE).getInt("pixelSubmitTest", 0);
-        return mode >= 0 && mode <= 3 ? mode : 0;
+        return mode >= 0 && mode <= 5 ? mode : 0;
     }
 
     static int paceMode(Context c) {
@@ -59,10 +59,21 @@ edit(java / "Gpu.java", "final class Gpu {", '''final class Gpu {
 for prefix in ("Probe probe = ", "return "):
     edit(java / "Gpu.java", prefix + "a.effectiveProbe(device, home, log, from);",
          prefix + "composition(c, device, a.effectiveProbe(device, home, log, from));")
+# Rotate after selection reads the previous failure. An empty start must not replace history.
+edit(java / "Gpu.java", "            log.delete();\n            boolean prepDone", """            if ("Pixel 10 Pro".equals(android.os.Build.MODEL) && log.length() > 0) {
+                File previous = new File(home, "gpu-host.previous.log");
+                if (!log.renameTo(previous)) Log.w(TAG, "GPU log rotation failed, appending");
+            } else {
+                log.delete();
+            }
+            boolean prepDone""")
 edit(java / "Gpu.java", "cmd.addAll(hostFlags(home));", '''cmd.addAll(hostFlags(home));
                 boolean trace = "Pixel 10 Pro".equals(android.os.Build.MODEL)
                         && c.getSharedPreferences("panel", Context.MODE_PRIVATE).getBoolean("gpuTrace", false);
-                Collections.addAll(cmd, "--env", "IDROID_GPU_TRACE=" + (trace ? "1" : "0"),
+                boolean summary = trace && c.getSharedPreferences("panel", Context.MODE_PRIVATE)
+                        .getBoolean("gpuSummary", false);
+                Collections.addAll(cmd, "--env", "IDROID_GPU_SUMMARY=" + (summary ? "1" : "0"),
+                        "--env", "IDROID_GPU_TRACE=" + (trace ? "1" : "0"),
                         "--env", "IDROID_GPU_PACE=" + paceMode(c),
                         "--env", "IDROID_GPU_EXPERIMENT=" + experiment(c));''')
 row = "g = group(getString(R.string.settings_developer_diagnostics));"
@@ -72,6 +83,9 @@ edit(java / "SettingsActivity.java", row, row + '''
             ui.switchRow(g, getString(R.string.pixel_gpu_trace), getString(R.string.pixel_gpu_detail),
                     prefs.getBoolean("gpuTrace", false),
                     (button, checked) -> prefs.edit().putBoolean("gpuTrace", checked).apply());
+            ui.switchRow(g, getString(R.string.pixel_summary), getString(R.string.pixel_summary_detail),
+                    prefs.getBoolean("gpuSummary", false),
+                    (button, checked) -> prefs.edit().putBoolean("gpuSummary", checked).apply());
             String[] modes = getResources().getStringArray(R.array.pixel_gpu_modes);
             int selectedMode = Gpu.paceMode(this);
             String modeTitle = getString(R.string.pixel_gpu_pace);
@@ -109,12 +123,20 @@ for suffix, title, detail in [
         ("CPU composition", "Exclude only backboardd on iPhone and retain app GPU rendering. Applies on next boot.",
          "Vulkan experiment", "Fresh command pools", "Clear stale buffer bindings")
     )
+    cache = "失敗したパイプライン生成の反復を抑制" if suffix == "-ja" else "Cache pipeline refusals"
+    bypass, summary, summary_detail = (
+        ("初回OOMで描画の再送信を省略", "GPU診断を軽量化", "GPU診断時に統計と異常を中心に記録します。詳細な送信履歴は省略します。")
+        if suffix == "-ja" else
+        ("Skip draw retry on first device OOM", "Compact GPU diagnostics", "Keep statistics and failures and omit per-submit details when tracing.")
+    )
     (app / f"res/values{suffix}/pixel_gpu.xml").write_text(f"""<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
 <resources>
     <string name="pixel_compose">{compose}</string>
     <string name="pixel_compose_detail">{compose_detail}</string>
     <string name="pixel_test_title">{test_title}</string>
-    <string-array name="pixel_tests"><item>OFF</item><item>vkQueueSubmit</item><item>{pools}</item><item>{stale}</item></string-array>
+    <string-array name="pixel_tests"><item>OFF</item><item>vkQueueSubmit</item><item>{pools}</item><item>{stale}</item><item>{bypass}</item><item>{cache}</item></string-array>
+    <string name="pixel_summary">{summary}</string>
+    <string name="pixel_summary_detail">{summary_detail}</string>
     <string name="pixel_gpu_trace">{title}</string>
     <string name="pixel_gpu_detail">{detail}</string>
     <string-array name="pixel_gpu_modes"><item>OFF</item><item>{standard}</item><item>{stability}</item></string-array>
@@ -125,6 +147,7 @@ for suffix, title, detail in [
 
 # Use the existing bounded logcat reader. Capture the trace before collecting other logs.
 logs = java / "LogShare.java"
+edit(logs, '"gpu-host.log", "gpu-probe.log"', '"gpu-host.log", "gpu-host.previous.log", "gpu-probe.log"')
 edit(logs, "logcat(out);", 'logcat(out, "logcat.txt");')
 edit(logs, "File home = Kernel.home(c);\n            text(out,", '''File home = Kernel.home(c);
             logcat(out, "gpu-trace.txt", "iDroidGPU:I", "*:S");

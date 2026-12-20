@@ -1,0 +1,909 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: iDroid Diagnostics <diagnostics@example.invalid>
+Date: Sun, 20 Dec 2026 17:10:27 +0900
+Subject: [PATCH] Runtime: compare first-OOM withdrawal and pipeline refusal
+ caching
+
+Skip the guest retry only on device OOM and still submit withdrawal work. Keep the refusal experiment separate and cache only vkCreateGraphicsPipelines ERROR_UNKNOWN. Support compact diagnostics.
+
+Pipeline cells and regression tests adapted from tiann/iDroid e74136f (#3663), GPL-2.0-or-later OR LGPL-3.0-or-later.
+
+Upstream-Status: Inappropriate [iDroid diagnostic experiments]
+Signed-off-by: iDroid Diagnostics <diagnostics@example.invalid>
+---
+ crates/metal2vulkan-runtime/src/complete.rs   |   2 +-
+ crates/metal2vulkan-runtime/src/device.rs     |   2 +-
+ crates/metal2vulkan-runtime/src/lib.rs        |  33 +++
+ crates/metal2vulkan-runtime/src/record.rs     |   9 +-
+ crates/metal2vulkan-runtime/src/render.rs     | 167 ++++++++++-----
+ crates/metal2vulkan-runtime/src/submit.rs     |  37 +++-
+ .../src/tests/failed_submits.rs               | 167 ++++++++-------
+ .../metal2vulkan-runtime/src/tests/labels.rs  |   1 +
+ .../src/tests/main_cells.rs                   | 196 +++++++++++++++++-
+ 9 files changed, 474 insertions(+), 140 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/complete.rs b/crates/metal2vulkan-runtime/src/complete.rs
+index 465c3ea758febba1623eaab106ea2ef28080e70f..3965964bc8283e1b6ba4db9d55ecdb79e92cd6b1 100644
+--- a/crates/metal2vulkan-runtime/src/complete.rs
++++ b/crates/metal2vulkan-runtime/src/complete.rs
+@@ -1149,7 +1149,7 @@ pub(crate) fn run(core: Arc<Core>) {
+                         let _previous = done.completed.fetch_max(reached, Ordering::SeqCst);
+                         #[cfg(target_os = "android")]
+                         if reached > _previous {
+-                            gpu_trace!("complete semaphore={:?} reached={reached}", done.progress);
++                            gpu_detail!("complete semaphore={:?} reached={reached}", done.progress);
+                         }
+                         let before = retire.len();
+                         while state
+diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-runtime/src/device.rs
+index 06a36c91f86c455161935791ad2cc8a526e81c4b..02cf57b057008704fd11f2e795f8e306e32b805b 100644
+--- a/crates/metal2vulkan-runtime/src/device.rs
++++ b/crates/metal2vulkan-runtime/src/device.rs
+@@ -692,7 +692,7 @@ pub struct DeviceOptions {
+     /// Bound progress lead from the first submission, independently of tracing.
+     #[cfg(target_os = "android")]
+     pub pace_continuously: bool,
+-    /// Diagnostic variant: 1 legacy submit, 2 fresh recorders, 3 clear stale set-0 bindings.
++    /// Diagnostic variant: 1 legacy submit, 2 fresh recorders, 3 clear stale set-0 bindings, 4 withdraw on first device OOM.
+     #[cfg(any(target_os = "android", test))]
+     pub submit_experiment: u8,
+     /// The consumer's hooks around each allocation of the pool: its map before any of its blocks
+diff --git a/crates/metal2vulkan-runtime/src/lib.rs b/crates/metal2vulkan-runtime/src/lib.rs
+index 9fd20d913b8bb22c8af02d6c368561a531a6a41a..3dd12f55b9c67190d36cef5e2397a95fb907f25f 100644
+--- a/crates/metal2vulkan-runtime/src/lib.rs
++++ b/crates/metal2vulkan-runtime/src/lib.rs
+@@ -18,6 +18,29 @@ pub fn install_gpu_trace(write: fn(std::fmt::Arguments<'_>)) {
+ #[cfg(target_os = "android")]
+ static GPU_TRACE: std::sync::OnceLock<fn(std::fmt::Arguments<'_>)> = std::sync::OnceLock::new();
+ 
++/// Suppress high-rate detail before formatting it. Keep errors and aggregate inputs.
++#[cfg(target_os = "android")]
++pub fn summary_trace() {
++    SUMMARY.store(true, std::sync::atomic::Ordering::Relaxed);
++}
++
++#[cfg(target_os = "android")]
++static SUMMARY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
++
++#[cfg(target_os = "android")]
++fn detail_trace() -> bool {
++    !SUMMARY.load(std::sync::atomic::Ordering::Relaxed)
++}
++
++macro_rules! gpu_detail {
++    ($($args:tt)*) => {
++        #[cfg(target_os = "android")]
++        if crate::detail_trace() {
++            gpu_trace!($($args)*);
++        }
++    };
++}
++
+ macro_rules! gpu_trace {
+     ($($args:tt)*) => {
+         #[cfg(target_os = "android")]
+@@ -27,6 +50,16 @@ macro_rules! gpu_trace {
+     };
+ }
+ 
++// One experiment per host lifetime. Unit tests exercise the opt-in path.
++static CACHE_REFUSALS: std::sync::atomic::AtomicBool =
++    std::sync::atomic::AtomicBool::new(cfg!(test));
++
++/// Cache only unknown graphics-pipeline creation failures for this diagnostic host.
++#[cfg(target_os = "android")]
++pub fn cache_graphics_refusals() {
++    CACHE_REFUSALS.store(true, std::sync::atomic::Ordering::Relaxed);
++}
++
+ mod alias;
+ mod arena;
+ mod arrays;
+diff --git a/crates/metal2vulkan-runtime/src/record.rs b/crates/metal2vulkan-runtime/src/record.rs
+index 13ba1dc1113df500d2bdd226de7a0a3e2f1ec831..bfcef73f753f61b50d7fb2c36ee7e9c60ec30ac9 100644
+--- a/crates/metal2vulkan-runtime/src/record.rs
++++ b/crates/metal2vulkan-runtime/src/record.rs
+@@ -414,7 +414,7 @@ impl Recorders {
+         (self.resets).fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+         if core.work.experiment == 2 {
+             // Same retirement point as reset. Destroying the pool frees all its buffers.
+-            gpu_trace!("retire pool={:?} completed={}", recorder.pool, core.done.completed());
++            gpu_detail!("retire pool={:?} completed={}", recorder.pool, core.done.completed());
+             core.reaper.give(Job::Free(Free::CommandPool(recorder.pool)));
+             return;
+         }
+@@ -423,7 +423,7 @@ impl Recorders {
+             true => vk::CommandPoolResetFlags::empty(),
+             false => vk::CommandPoolResetFlags::RELEASE_RESOURCES,
+         };
+-        gpu_trace!(
++        gpu_detail!(
+             "reset begin pool={:?} used={} cmds={:?} warm={warm} completed={}",
+             recorder.pool,
+             recorder.used,
+@@ -433,7 +433,10 @@ impl Recorders {
+         // SAFETY: no command buffer of the pool is pending. A failed reset (a lost device) leaves
+         // the pool to be destroyed.
+         let reset = unsafe { core.device.reset_command_pool(recorder.pool, flags) };
+-        gpu_trace!("reset end pool={:?} result={reset:?}", recorder.pool);
++        #[cfg(target_os = "android")]
++        if reset.is_err() || crate::detail_trace() {
++            gpu_trace!("reset end pool={:?} result={reset:?}", recorder.pool);
++        }
+         recorder.used = 0;
+         recorder.secondary_used = 0;
+         match warm {
+diff --git a/crates/metal2vulkan-runtime/src/render.rs b/crates/metal2vulkan-runtime/src/render.rs
+index f120d0e4a39d11c88422627b84d2cfed12dcf30d..8dd6948ef998b80fc917b49c748fc6b19fbd8997 100644
+--- a/crates/metal2vulkan-runtime/src/render.rs
++++ b/crates/metal2vulkan-runtime/src/render.rs
+@@ -996,13 +996,13 @@ impl Bare {
+ /// The cell of one of a content's `VkPipeline`s: a main one ([`Cells::primary`],
+ /// [`Cells::named`]), made by a state's [`RenderPipelineState::finish_pipeline`] call or by the
+ /// first draw that needs it, or another ([`Cells::later`]), made by the first draw that takes it;
+-/// a draw that meets a make in flight waits for it. It is made by one thread at a time; a make
+-/// that failed keeps nothing, and the next call or draw, a draw that waited for it included,
+-/// makes it again.
++/// a draw that meets a make in flight waits for it. It is made by one thread at a time; a transient
++/// failure keeps nothing so the next call or draw tries again, while a permanent Vulkan creation
++/// refusal is kept so draws do not re-submit a pipeline the driver refuses.
+ #[derive(Default)]
+ pub(crate) struct Main {
+-    /// The pipeline once made, which a draw reads with no lock.
+-    made: OnceLock<vk::Pipeline>,
++    /// The pipeline once made, or a permanent Vulkan creation refusal, which a draw reads with no lock.
++    made: OnceLock<Result<vk::Pipeline, (&'static str, vk::Result)>>,
+     /// Whether a thread is making it.
+     making: Mutex<bool>,
+     /// Signalled when a make ends, made or failed: a draw waiting for it looks again.
+@@ -1105,24 +1105,71 @@ impl Drop for Making<'_> {
+     }
+ }
+ 
++/// Returns the `(call, result)` of a Vulkan creation refusal that should be cached on a [`Main`]
++/// cell rather than retried on every draw. Transient errors (out of memory or a lost device) and
++/// non-Vulkan errors return `None`.
++fn permanent_failure(error: &Error) -> Option<(&'static str, vk::Result)> {
++    if !crate::CACHE_REFUSALS.load(std::sync::atomic::Ordering::Relaxed) {
++        return None;
++    }
++    match *error {
++        Error::Vulkan { call: "vkCreateGraphicsPipelines", result: vk::Result::ERROR_UNKNOWN } =>
++            Some(("vkCreateGraphicsPipelines", vk::Result::ERROR_UNKNOWN)),
++        _ => None,
++    }
++}
++
++/// Resolves a requested pipeline make against a companion cell's `make_ahead` result.
++///
++/// When the requested pipeline succeeded and the companion failed with a permanent Vulkan
++/// refusal, the companion cell has already cached that refusal; keep the requested pipeline
++/// usable rather than discarding it and poisoning the requested cell. Transient companion
++/// errors discard the requested handle and return the error so both cells may retry.
++pub(crate) fn combine_companion(
++    primary: Result<vk::Pipeline, Error>,
++    companion: Result<(), Error>,
++    discard: impl FnOnce(vk::Pipeline),
++) -> Result<vk::Pipeline, Error> {
++    match (primary, companion) {
++        (Ok(pipeline), Ok(())) => Ok(pipeline),
++        (Ok(pipeline), Err(error)) if permanent_failure(&error).is_some() => Ok(pipeline),
++        (Ok(pipeline), Err(error)) => {
++            discard(pipeline);
++            Err(error)
++        }
++        (Err(error), _) => Err(error),
++    }
++}
++
+ impl Main {
+     /// The pipeline, where it is made.
+     fn get(&self) -> Option<vk::Pipeline> {
+-        self.made.get().copied()
++        self.made.get().and_then(|r| r.ok())
++    }
++
++    /// The resolved outcome, where the pipeline was made or permanently refused.
++    fn resolved(&self) -> Option<Result<vk::Pipeline, Error>> {
++        self.made
++            .get()
++            .map(|r| r.map_err(|(call, result)| Error::Vulkan { call, result }))
+     }
+ 
+-    /// Makes the pipeline with `make` on the calling thread, where it is neither made nor being
+-    /// made: its nanoseconds where this made it, none where it did not need to, or the make's
+-    /// error, which keeps nothing.
++    /// Makes the pipeline with `make` on the calling thread, where it is neither resolved nor being
++    /// made: its nanoseconds where this made it, `None` where it is already made or another thread
++    /// is making it, or the error (permanent Vulkan refusals are cached and returned immediately;
++    /// transient failures keep nothing).
+     pub(crate) fn make_ahead(
+         &self,
+         make: impl FnOnce() -> Result<vk::Pipeline, Error>,
+     ) -> Result<Option<u64>, Error> {
+-        if self.made.get().is_some() {
+-            return Ok(None);
++        if let Some(resolved) = self.resolved() {
++            return resolved.map(|_| None);
+         }
+         let mut making = lock(&self.making);
+-        if *making || self.made.get().is_some() {
++        if let Some(resolved) = self.resolved() {
++            return resolved.map(|_| None);
++        }
++        if *making {
+             return Ok(None);
+         }
+         *making = true;
+@@ -1132,17 +1179,18 @@ impl Main {
+         Ok(Some(host_time().saturating_sub(began)))
+     }
+ 
+-    /// The pipeline: read with no lock where it is made; else waited for where another thread is
+-    /// making it, and made with `make` on the calling thread where none is or that make failed. A
+-    /// call that did not find it made is a first-use wait at `site`.
++    /// The pipeline: read with no lock where it is made or permanently refused; else waited for
++    /// where another thread is making it, and made with `make` on the calling thread where none is
++    /// or that make failed transiently. A call that did not find it resolved is a first-use wait at
++    /// `site`.
+     pub(crate) fn pipeline(
+         &self,
+         counters: &Counters,
+         site: FirstUse,
+         make: impl FnOnce() -> Result<vk::Pipeline, Error>,
+     ) -> Result<vk::Pipeline, Error> {
+-        if let Some(pipeline) = self.get() {
+-            return Ok(pipeline);
++        if let Some(resolved) = self.resolved() {
++            return resolved;
+         }
+         let began = host_time();
+         let pipeline = self.waited(make)?;
+@@ -1156,8 +1204,8 @@ impl Main {
+         &self,
+         make: impl FnOnce() -> Result<vk::Pipeline, Error>,
+     ) -> Result<vk::Pipeline, Error> {
+-        if let Some(pipeline) = self.get() {
+-            return Ok(pipeline);
++        if let Some(resolved) = self.resolved() {
++            return resolved;
+         }
+         let mut making = lock(&self.making);
+         while *making {
+@@ -1170,27 +1218,38 @@ impl Main {
+             });
+             making = (self.ended.wait(making)).unwrap_or_else(PoisonError::into_inner);
+         }
+-        let made = self.get();
+-        if made.is_none() {
++        let resolved = self.resolved();
++        if resolved.is_none() {
+             *making = true;
+         }
+         drop(making);
+-        match made {
+-            Some(pipeline) => Ok(pipeline),
++        match resolved {
++            Some(result) => result,
+             None => self.make(make),
+         }
+     }
+ 
+-    /// Runs `make`, the cell marked as being made by the caller, and keeps what it made.
++    /// Runs `make`, the cell marked as being made by the caller, and keeps what it made (or a
++    /// permanent Vulkan refusal).
+     fn make(
+         &self,
+         make: impl FnOnce() -> Result<vk::Pipeline, Error>,
+     ) -> Result<vk::Pipeline, Error> {
+         let _making = Making(self);
+-        let pipeline = make()?;
+-        // Only the thread that marked the cell sets it, and it was empty when marked.
+-        let _ = self.made.set(pipeline);
+-        Ok(pipeline)
++        match make() {
++            Ok(pipeline) => {
++                // Only the thread that marked the cell sets it, and it was empty when marked.
++                let _ = self.made.set(Ok(pipeline));
++                Ok(pipeline)
++            }
++            Err(error) => {
++                if let Some(failure) = permanent_failure(&error) {
++                    gpu_trace!("pipeline cached call={} result={:?}", failure.0, failure.1);
++                    let _ = self.made.set(Err(failure));
++                }
++                Err(error)
++            }
++        }
+     }
+ }
+ 
+@@ -2883,15 +2942,37 @@ impl RenderCompiled {
+         let primary = (
+             self.class(vk::PrimitiveTopology::TRIANGLE_LIST),
+             &cells.primary,
++            [
++                self.bare.as_ref().map(|b| &b.cells.primary),
++                self.words.as_ref().map(|w| &w.cells.primary),
++                self.bare.as_ref().map(|b| &b.word_cells.primary),
++            ],
+         );
+-        let named = self.named.map(|list| (list, &cells.named));
++        let named = self.named.map(|list| {
++            (
++                list,
++                &cells.named,
++                [
++                    self.bare.as_ref().map(|b| &b.cells.named),
++                    self.words.as_ref().map(|w| &w.cells.named),
++                    self.bare.as_ref().map(|b| &b.word_cells.named),
++                ],
++            )
++        });
+         let mut failed = None;
+-        for (class, main) in std::iter::once(primary).chain(named) {
++        for (class, main, companions) in std::iter::once(primary).chain(named) {
+             match main.make_ahead(|| self.make_formed(class, Raster::default(), true)) {
+                 Ok(Some(nanos)) => self.core.counters.finished(nanos),
+                 Ok(None) => {}
+                 Err(error) => failed = failed.or(Some(error)),
+             }
++            // A permanent refusal of any companion form or words twin stays cached on its own
++            // cell without discarding a working requested form; still report it from finish_pipeline.
++            for companion in companions.into_iter().flatten() {
++                if let Some(Err(error)) = companion.resolved() {
++                    failed = failed.or(Some(error));
++                }
++            }
+         }
+         match failed {
+             Some(error) => {
+@@ -3143,13 +3224,9 @@ impl RenderCompiled {
+             return Ok(plain);
+         };
+         let make = || self.make_twin(class, raster, inputs);
+-        match self.ahead(cells, (class, raster), make) {
+-            Ok(()) => Ok(plain),
+-            Err(error) => {
+-                (self.core.reaper).give(Job::Free(Free::Pipeline(plain)));
+-                Err(error)
+-            }
+-        }
++        combine_companion(Ok(plain), self.ahead(cells, (class, raster), make), |p| {
++            (self.core.reaper).give(Job::Free(Free::Pipeline(p)));
++        })
+     }
+ 
+     /// [`make_twinned`](Self::make_twinned) of the form `inputs` names, and, on a device without
+@@ -3160,8 +3237,9 @@ impl RenderCompiled {
+     /// other form's runs on one helper thread that lives only for this make, beside this form's
+     /// on the calling thread, and the make takes as long as the longer of the two. Where the
+     /// helper cannot start, the calling thread makes the other form after its own. Where the
+-    /// other's fails, this form's is given back and the error answered; where this form's fails,
+-    /// the other's stays in its cell.
++    /// other's fails permanently, that refusal stays cached on the other form's cell without
++    /// discarding a working requested form; where it fails transiently, this form's is given back
++    /// and the error answered. Where this form's fails, the other's stays in its cell.
+     fn make_formed(
+         &self,
+         class: vk::PrimitiveTopology,
+@@ -3188,14 +3266,9 @@ impl RenderCompiled {
+             };
+             (made, other)
+         });
+-        match (made, other) {
+-            (Ok(made), Ok(())) => Ok(made),
+-            (Ok(made), Err(error)) => {
+-                (self.core.reaper).give(Job::Free(Free::Pipeline(made)));
+-                Err(error)
+-            }
+-            (Err(error), _) => Err(error),
+-        }
++        combine_companion(made, other, |p| {
++            (self.core.reaper).give(Job::Free(Free::Pipeline(p)));
++        })
+     }
+ 
+     /// `make`, one form's make of a make of both ([`make_formed`](Self::make_formed)), for the
+diff --git a/crates/metal2vulkan-runtime/src/submit.rs b/crates/metal2vulkan-runtime/src/submit.rs
+index be6e20387f052c05ee26a0a050fd0fb111861dbb..546a36b62d7f5416816f6a0a322e98d42f69c082 100644
+--- a/crates/metal2vulkan-runtime/src/submit.rs
++++ b/crates/metal2vulkan-runtime/src/submit.rs
+@@ -4116,13 +4116,21 @@ fn submit(
+                 timed = Some(timing);
+                 DeviceLoss::of("vkQueueSubmit2")(result)
+             }
++            CallError::WaitLost => DeviceLoss::of("vkWaitSemaphores")(vk::Result::ERROR_DEVICE_LOST),
+             CallError::Drain(result) => DeviceLoss::of("vkQueueWaitIdle")(result),
+         };
+         match calls(core, &queue, &parts, 0) {
+             Ok(used) => sync_used = used,
+             Err((_, err)) if !err.short_of_memory() => ok = Err(lost(err)),
+             Err((from, _failure)) => {
+-                core.counters.count(Metric::SubmitRetries);
++                // Only a failed submit leaves all its inputs untouched. A drain error
++                // or a runtime-only part cannot be recovered by dropping guest work.
++                let bypass = core.work.experiment == 4
++                    && matches!(_failure, CallError::Submit(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY, _))
++                    && parts[from].1.iter().any(|s| s.seq.is_some() && s.command.is_some());
++                if !bypass {
++                    core.counters.count(Metric::SubmitRetries);
++                }
+                 drop(queue);
+                 #[cfg(target_os = "android")]
+                 {
+@@ -4146,11 +4154,23 @@ fn submit(
+                     .unwrap_or(earlier);
+                 let _wait = core.done.wait(core, before);
+                 let _reclaimed = core.pool.free_idle_now(std::time::Instant::now() + complete::LOSS_POLL);
+-                gpu_trace!("retry value={value} before={before} waited={} reclaim_pass={_reclaimed}", _wait.is_ok());
++                let _action = if bypass { "bypass" } else { "retry" };
++                gpu_trace!("{_action} value={value} before={before} waited={} reclaim_pass={_reclaimed}", _wait.is_ok());
+                 #[cfg(target_os = "android")]
+-                trace_memory(core, value, "retry");
++                trace_memory(core, value, _action);
+                 queue = lock(&core.queue);
+-                match calls(core, &queue, &parts, from) {
++                // Enter the existing withdrawal path with the actual first error. Never
++                // signal progress on the CPU. Runtime uploads/layout moves still have to run.
++                let retry = if bypass {
++                    if _wait.is_err() {
++                        Err((from, CallError::WaitLost))
++                    } else {
++                        Err((from, _failure))
++                    }
++                } else {
++                    calls(core, &queue, &parts, from)
++                };
++                match retry {
+                     Ok(used) => sync_used = used,
+                     Err((_, err)) if !err.short_of_memory() => ok = Err(lost(err)),
+                     Err((from, _)) => {
+@@ -4262,6 +4282,7 @@ fn submit(
+ }
+ 
+ enum CallError {
++    WaitLost,
+     Submit(vk::Result, Timed),
+     Drain(vk::Result),
+ }
+@@ -4364,7 +4385,7 @@ fn call(
+     #[cfg(not(any(target_os = "linux", target_os = "android")))]
+     let (fence, _) = (vk::Fence::null(), last);
+     #[cfg(target_os = "android")]
+-    if crate::GPU_TRACE.get().is_some() {
++    if crate::GPU_TRACE.get().is_some() && crate::detail_trace() {
+         for stage in part {
+             gpu_trace!(
+                 "stage queue={queue:?} seq={:?} cmd={:?} waits={} signals={:?}",
+@@ -4379,7 +4400,7 @@ fn call(
+             );
+         }
+     }
+-    gpu_trace!("submit begin queue={queue:?} fence={fence:?} last={last} legacy={} during_free={}",
++    gpu_detail!("submit begin queue={queue:?} fence={fence:?} last={last} legacy={} during_free={}",
+         core.work.experiment == 1 && legacy_compatible(&merged), call.entered_in_free());
+     let result = match failed {
+         true => Err(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY),
+@@ -4549,6 +4570,10 @@ fn trace_memory(core: &Core, value: u64, phase: &str) {
+         core.done.completed(), live(Gauge::SharedAllocationBytes), live(Gauge::PrivateAllocationBytes),
+         live(Gauge::SharedIdleBytes), live(Gauge::PrivateIdleBytes), live(Gauge::StagingBytes)
+     );
++    gpu_trace!("resources {phase} value={value} textures={} blocks_busy={} command_buffers={} shadow_bytes={} resolve_bytes={} pipeline_cache_bytes={} spilled_bytes={}",
++        live(Gauge::Textures), live(Gauge::AllocationsInUse), live(Gauge::CommandBuffers),
++        live(Gauge::ShadowBytes), live(Gauge::ResolveImageBytes), live(Gauge::PipelineCacheBytes),
++        live(Gauge::SpilledBytes));
+     let instance = core.instance.vk();
+     if core.work.has_budget.get().is_none() {
+         // SAFETY: physical belongs to this live instance. Retry transient query errors.
+diff --git a/crates/metal2vulkan-runtime/src/tests/failed_submits.rs b/crates/metal2vulkan-runtime/src/tests/failed_submits.rs
+index e3deb9a475756c6723c76feb1e7385e971b618a2..de7469eec6a0df590bd5b62c3753e3b64087db24 100644
+--- a/crates/metal2vulkan-runtime/src/tests/failed_submits.rs
++++ b/crates/metal2vulkan-runtime/src/tests/failed_submits.rs
+@@ -97,86 +97,99 @@ fn a_submission_failed_once_for_memory_goes_on_its_retry() {
+ #[test]
+ fn a_submission_failed_twice_for_memory_ends_its_command_buffer() {
+     each_device(Label::FailedSubmitTwice, |name, _, device| {
+-        let mut arena = Arena::new(&device);
+-        let (target, later_target) = (arena.buffer(), arena.buffer());
+-        let queue = queue(&device);
+-        let event = shared_event(&device);
+-        let side = 4;
+-        let d = TextureDescriptor::new(TextureType::Type2D, PixelFormat::RGBA8Unorm, side, side);
+-        (device.grant_indices(IndexClass::Texture, 4096, 1)).expect("a grant");
+-        let texture =
+-            (device.new_texture(&d, Some(4096))).unwrap_or_else(|e| panic!("{name}: {e}"));
+-        let whole = Region {
+-            origin: [0; 3],
+-            size: [side, side, 1],
+-        };
+-        let row = u64::from(side) * 4;
+-        let written: Vec<u8> = (0..side * side * 4).map(|at| (at * 7 + 3) as u8).collect();
+-        (texture.replace_region(whole, 0, 0, HostBytes::from(&written[..]), row, 0))
+-            .unwrap_or_else(|e| panic!("{name}: a host write: {e}"));
+-        let core = device.core();
+-        let before = device.counters().metrics();
+-        core.fail_submits.store(2, Relaxed);
+-        let failed = queue.command_buffer().expect("a command buffer");
+-        fill(&failed, &target, 7);
+-        (failed.encode_signal_event(event.as_event(), 5)).expect("a signal");
+-        assert_eq!(
+-            run(name, &failed),
+-            Some(CommandBufferError::OutOfMemory),
+-            "{name}: out of memory"
+-        );
+-        assert_eq!(
+-            core.fail_submits.load(Relaxed),
+-            0,
+-            "{name}: both calls failed"
+-        );
+-        assert_eq!(
+-            counted(&device, &before),
+-            (1, 1),
+-            "{name}: (retries, out of memory)"
+-        );
+-        assert_eq!(device.loss(), None, "{name}: the device lives");
+-        assert_eq!(
+-            (failed.gpu_start_time(), failed.gpu_end_time()),
+-            (0, 0),
+-            "{name}: no GPU times"
+-        );
+-        assert_eq!(word(&target), 0, "{name}: the fill never ran");
+-        assert_eq!(event.signaled_value(), 0, "{name}: the signal never ran");
+-        let mut read = vec![0; written.len()];
+-        (texture.get_bytes(&mut read, row, 0, whole, 0, 0))
+-            .unwrap_or_else(|e| panic!("{name}: a host read: {e}"));
+-        assert_eq!(read, written, "{name}: the upload of the commit ran");
+-        let later = queue.command_buffer().expect("a command buffer");
+-        fill(&later, &later_target, 9);
+-        (later.encode_signal_event(event.as_event(), 6)).expect("a signal");
+-        assert_eq!(
+-            run(name, &later),
+-            None,
+-            "{name}: a later command buffer completes"
+-        );
+-        assert_eq!(word(&later_target), 9, "{name}: its fill ran");
+-        within(name, || event.signaled_value() == 6);
+-        report(
+-            name,
+-            &device,
+-            &before,
+-            "out of memory twice, the device alive",
+-        );
+-        drop((
+-            failed,
+-            later,
+-            texture,
+-            event,
+-            queue,
+-            target,
+-            later_target,
+-            arena,
+-            device,
+-        ));
++        check_withdrawal(name, device, 1);
+     });
+ }
+ 
++#[test]
++fn first_device_oom_withdraws_without_retrying_guest_commands() {
++    crate::tests::command::on_device::each_device_with(
++        Label::FailedSubmitFirst,
++        || crate::DeviceOptions { submit_experiment: 4, ..Default::default() },
++        |name, _, device| check_withdrawal(name, device, 0),
++    );
++}
++
++fn check_withdrawal(name: &str, device: Device, retries: u64) {
++    let mut arena = Arena::new(&device);
++    let (target, later_target) = (arena.buffer(), arena.buffer());
++    let queue = queue(&device);
++    let event = shared_event(&device);
++    let side = 4;
++    let d = TextureDescriptor::new(TextureType::Type2D, PixelFormat::RGBA8Unorm, side, side);
++    (device.grant_indices(IndexClass::Texture, 4096, 1)).expect("a grant");
++    let texture =
++        (device.new_texture(&d, Some(4096))).unwrap_or_else(|e| panic!("{name}: {e}"));
++    let whole = Region {
++        origin: [0; 3],
++        size: [side, side, 1],
++    };
++    let row = u64::from(side) * 4;
++    let written: Vec<u8> = (0..side * side * 4).map(|at| (at * 7 + 3) as u8).collect();
++    (texture.replace_region(whole, 0, 0, HostBytes::from(&written[..]), row, 0))
++        .unwrap_or_else(|e| panic!("{name}: a host write: {e}"));
++    let core = device.core();
++    let before = device.counters().metrics();
++    core.fail_submits.store(1 + retries as u32, Relaxed);
++    let failed = queue.command_buffer().expect("a command buffer");
++    fill(&failed, &target, 7);
++    (failed.encode_signal_event(event.as_event(), 5)).expect("a signal");
++    assert_eq!(
++        run(name, &failed),
++        Some(CommandBufferError::OutOfMemory),
++        "{name}: out of memory"
++    );
++    assert_eq!(
++        core.fail_submits.load(Relaxed),
++        0,
++        "{name}: injected failures consumed"
++    );
++    assert_eq!(
++        counted(&device, &before),
++        (retries, 1),
++        "{name}: (retries, out of memory)"
++    );
++    assert_eq!(device.loss(), None, "{name}: the device lives");
++    assert_eq!(
++        (failed.gpu_start_time(), failed.gpu_end_time()),
++        (0, 0),
++        "{name}: no GPU times"
++    );
++    assert_eq!(word(&target), 0, "{name}: the fill never ran");
++    assert_eq!(event.signaled_value(), 0, "{name}: the signal never ran");
++    let mut read = vec![0; written.len()];
++    (texture.get_bytes(&mut read, row, 0, whole, 0, 0))
++        .unwrap_or_else(|e| panic!("{name}: a host read: {e}"));
++    assert_eq!(read, written, "{name}: the upload of the commit ran");
++    let later = queue.command_buffer().expect("a command buffer");
++    fill(&later, &later_target, 9);
++    (later.encode_signal_event(event.as_event(), 6)).expect("a signal");
++    assert_eq!(
++        run(name, &later),
++        None,
++        "{name}: a later command buffer completes"
++    );
++    assert_eq!(word(&later_target), 9, "{name}: its fill ran");
++    within(name, || event.signaled_value() == 6);
++    report(
++        name,
++        &device,
++        &before,
++        "out of memory, the device alive",
++    );
++    drop((
++        failed,
++        later,
++        texture,
++        event,
++        queue,
++        target,
++        later_target,
++        arena,
++        device,
++    ));
++}
++
+ /// A group of three fills held behind busy work and sent member by member, a part each: the first
+ /// part's call goes, the second's fails, and so does its retry. The first member completes; the
+ /// second and the third, of the parts from the one that failed, end `OutOfMemory`, their fills
+diff --git a/crates/metal2vulkan-runtime/src/tests/labels.rs b/crates/metal2vulkan-runtime/src/tests/labels.rs
+index a4bd24b6f57926b61a8e24b6c5b64caff0429f0c..03d201b7ca6ea911782b5a08794f492f981cc86a 100644
+--- a/crates/metal2vulkan-runtime/src/tests/labels.rs
++++ b/crates/metal2vulkan-runtime/src/tests/labels.rs
+@@ -476,6 +476,7 @@ labels! {
+     FailedRecordWrittenEndTwice = "failed_record_written_end_twice",
+     FailedRestoreWait = "failed_restore_wait",
+     FailedSubmitApart = "failed_submit_apart",
++    FailedSubmitFirst = "failed_submit_first",
+     FailedSubmitHeap = "failed_submit_heap",
+     FailedSubmitRetried = "failed_submit_retried",
+     FailedSubmitTwice = "failed_submit_twice",
+diff --git a/crates/metal2vulkan-runtime/src/tests/main_cells.rs b/crates/metal2vulkan-runtime/src/tests/main_cells.rs
+index 6527e48844a2acb16587c6b63fd1e5c49d88972d..c9a6522a59a0b70f601e4444646f029117ef6c80 100644
+--- a/crates/metal2vulkan-runtime/src/tests/main_cells.rs
++++ b/crates/metal2vulkan-runtime/src/tests/main_cells.rs
+@@ -2,10 +2,12 @@
+ //! `finish_pipeline` and a draw before it do with it, a driver's create that fails after the
+ //! state's answer included.
+ //!
+-//! - A finish whose make fails keeps nothing. A draw then makes the pipeline itself, a first-use
+-//!   wait on an unfinished pipeline; where its make fails too it answers the driver's error and
+-//!   counts no wait, and the next draw makes it. Once made, a draw reads it and a finish makes
+-//!   nothing.
++//! - A finish whose make fails transiently keeps nothing. A draw then makes the pipeline itself, a
++//!   first-use wait on an unfinished pipeline; where its make fails transiently too it answers the
++//!   driver's error and counts no wait, and the next draw makes it. Once made, a draw reads it and
++//!   a finish makes nothing.
++//! - A permanent Vulkan creation refusal is cached: subsequent draws, waiters, and `make_ahead`
++//!   calls return the cached error immediately without re-invoking the driver or counting waits.
+ //! - A draw that meets a finish's make in flight makes nothing itself: it waits for that make and
+ //!   takes its pipeline, and a second finish meanwhile makes nothing.
+ //! - A draw that waits for another's make in flight, which then fails, is not left waiting: it
+@@ -13,7 +15,7 @@
+ //!   content's other pipelines (`Cells::later` in `crate::render`) count theirs.
+ 
+ use crate::counters::{Counters, FirstUse};
+-use crate::render::{Main, WAITING};
++use crate::render::{combine_companion, Main, WAITING};
+ use crate::Error;
+ use ash::vk;
+ use ash::vk::Handle;
+@@ -141,3 +143,187 @@ fn a_draw_that_waited_for_a_make_that_failed_makes_the_pipeline_itself() {
+         "the second draw's wait, at its own site; the failed make's none"
+     );
+ }
++
++fn refused() -> Result<vk::Pipeline, Error> {
++    Err(Error::Vulkan {
++        call: "vkCreateGraphicsPipelines",
++        result: vk::Result::ERROR_UNKNOWN,
++    })
++}
++
++fn is_refused<T>(made: &Result<T, Error>) -> bool {
++    matches!(
++        made,
++        Err(Error::Vulkan {
++            call: "vkCreateGraphicsPipelines",
++            result: vk::Result::ERROR_UNKNOWN,
++        })
++    )
++}
++
++#[test]
++fn a_permanent_driver_refusal_is_cached_and_not_retried() {
++    let counters = Counters::new();
++    let main = Main::default();
++    assert!(is_refused(&main.pipeline(&counters, FirstUse::Unfinished, refused)));
++    assert_eq!(counters.metrics().first_use_unfinished_waits, 0);
++    let again = main.pipeline(&counters, FirstUse::Unfinished, || {
++        panic!("a permanently refused pipeline is not made again")
++    });
++    assert!(is_refused(&again));
++    assert_eq!(counters.metrics().first_use_unfinished_waits, 0);
++    let finish = main.make_ahead(|| panic!("a permanently refused pipeline is not made again"));
++    assert!(is_refused(&finish));
++}
++
++#[test]
++fn a_draw_waiting_on_a_permanent_refusal_receives_the_error_without_retrying() {
++    let counters = Counters::new();
++    let main = Main::default();
++    let (started, start) = mpsc::channel();
++    let (waits, waiting) = mpsc::channel();
++    let (main, counters) = (&main, &counters);
++    let (first, second) = std::thread::scope(|scope| {
++        let first = scope.spawn(move || {
++            main.pipeline(counters, FirstUse::Unfinished, || {
++                started.send(()).expect("the test's channel");
++                (waiting.recv_timeout(Duration::from_secs(10))).expect("the second draw waits");
++                refused()
++            })
++        });
++        start.recv().expect("the first draw's make began");
++        let second = scope.spawn(move || {
++            WAITING.set(Some(waits));
++            let res = main.pipeline(counters, FirstUse::Unfinished, || {
++                panic!("a waiter must not retry a permanent refusal")
++            });
++            WAITING.set(None);
++            res
++        });
++        (
++            first.join().expect("the first draw"),
++            second.join().expect("the second draw"),
++        )
++    });
++    assert!(is_refused(&first));
++    assert!(is_refused(&second));
++    assert_eq!(counters.metrics().first_use_unfinished_waits, 0);
++}
++
++#[test]
++fn a_companions_permanent_refusal_does_not_poison_a_working_variant() {
++    let counters = Counters::new();
++    let primary = Main::default();
++    let companion = Main::default();
++    let pipeline = vk::Pipeline::from_raw(21);
++    let mut discarded = false;
++
++    let first = primary.pipeline(&counters, FirstUse::Unfinished, || {
++        let other = companion.make_ahead(refused).map(drop);
++        combine_companion(Ok(pipeline), other, |_| discarded = true)
++    });
++    assert_eq!(first.ok(), Some(pipeline));
++    assert!(!discarded, "working primary must not be discarded");
++
++    let again = primary.pipeline(&counters, FirstUse::Unfinished, || {
++        panic!("working primary must stay cached")
++    });
++    assert_eq!(again.ok(), Some(pipeline));
++
++    let comp = companion.pipeline(&counters, FirstUse::Unfinished, || {
++        panic!("refused companion must stay cached")
++    });
++    assert!(is_refused(&comp));
++}
++
++#[test]
++fn a_primary_permanent_refusal_keeps_a_working_companion_usable() {
++    let counters = Counters::new();
++    let primary = Main::default();
++    let companion = Main::default();
++    let comp_pipeline = vk::Pipeline::from_raw(22);
++
++    let first = primary.pipeline(&counters, FirstUse::Unfinished, || {
++        let other = companion.make_ahead(|| Ok(comp_pipeline)).map(drop);
++        combine_companion(refused(), other, |_| panic!("nothing to discard"))
++    });
++    assert!(is_refused(&first));
++
++    let again = primary.pipeline(&counters, FirstUse::Unfinished, || {
++        panic!("refused primary must stay cached")
++    });
++    assert!(is_refused(&again));
++
++    let comp = companion.pipeline(&counters, FirstUse::Unfinished, || {
++        panic!("working companion must stay cached")
++    });
++    assert_eq!(comp.ok(), Some(comp_pipeline));
++}
++
++#[test]
++fn a_companions_transient_failure_discards_primary_and_allows_retry() {
++    let counters = Counters::new();
++    let primary = Main::default();
++    let companion = Main::default();
++    let p1 = vk::Pipeline::from_raw(31);
++    let p2 = vk::Pipeline::from_raw(32);
++    let c2 = vk::Pipeline::from_raw(33);
++    let mut discarded = false;
++
++    let first = primary.pipeline(&counters, FirstUse::Unfinished, || {
++        let other = companion.make_ahead(failed).map(drop);
++        combine_companion(Ok(p1), other, |p| {
++            assert_eq!(p, p1);
++            discarded = true;
++        })
++    });
++    assert!(is_failed(&first));
++    assert!(discarded, "transient companion failure discards primary");
++
++    let second = primary.pipeline(&counters, FirstUse::Unfinished, || {
++        let other = companion.make_ahead(|| Ok(c2)).map(drop);
++        combine_companion(Ok(p2), other, |_| panic!("retry succeeded"))
++    });
++    assert_eq!(second.ok(), Some(p2));
++    assert_eq!(
++        companion
++            .pipeline(&counters, FirstUse::Unfinished, || panic!("cached"))
++            .ok(),
++        Some(c2)
++    );
++}
++
++#[test]
++fn a_words_twins_permanent_refusal_is_reported_without_poisoning_plain() {
++    let counters = Counters::new();
++    let plain = Main::default();
++    let words_twin = Main::default();
++    let plain_pipeline = vk::Pipeline::from_raw(41);
++
++    let finish_res = plain.make_ahead(|| {
++        let twin = words_twin.make_ahead(refused).map(drop);
++        combine_companion(Ok(plain_pipeline), twin, |_| {
++            panic!("working plain pipeline must not be discarded")
++        })
++    });
++    assert!(matches!(finish_res, Ok(Some(_))));
++
++    // Mirrors RenderCompiled::finish checking companion cells (bare, words, bare words).
++    let companion_err = words_twin
++        .pipeline(&counters, FirstUse::Unfinished, || {
++            panic!("refused words twin must stay cached")
++        })
++        .err();
++    assert!(matches!(
++        companion_err,
++        Some(Error::Vulkan {
++            call: "vkCreateGraphicsPipelines",
++            result: vk::Result::ERROR_UNKNOWN,
++        })
++    ));
++
++    let draw = plain.pipeline(&counters, FirstUse::Unfinished, || {
++        panic!("working plain pipeline must stay cached")
++    });
++    assert_eq!(draw.ok(), Some(plain_pipeline));
++}
