@@ -1,0 +1,75 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: iDroid Diagnostics <diagnostics@example.invalid>
+Date: Sat, 19 Dec 2026 22:23:08 +0900
+Subject: [PATCH] Android: select Pixel GPU experiment and retain sparse host
+ history
+
+Record aggregate activity and failures on the existing host log when tracing so logcat rotation does not erase all evidence.
+
+Upstream-Status: Inappropriate [iDroid diagnostic experiment]
+Signed-off-by: iDroid Diagnostics <diagnostics@example.invalid>
+---
+ .../src/rt_platform/device.rs                 | 38 ++++++++++++++++++-
+ 1 file changed, 36 insertions(+), 2 deletions(-)
+
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/device.rs b/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
+index 937e8708e79cdd9a151aa743a8ec7631fa455a57..1fcbdbe258cf68fde1574e35817db3e0ca8e4fc6 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
+@@ -5921,13 +5921,47 @@ fn install_pixel_trace(options: &mut rt::DeviceOptions) {
+                 text: *const libc::c_char,
+             ) -> i32;
+         }
+-        if let Ok(line) = std::ffi::CString::new(args.to_string()) {
++        let line = args.to_string();
++        use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
++        static SUBMITS: AtomicU64 = AtomicU64::new(0);
++        static TIMEOUTS: AtomicU64 = AtomicU64::new(0);
++        static STALE: AtomicU64 = AtomicU64::new(0);
++        static FREES: AtomicU64 = AtomicU64::new(0);
++        if line.starts_with("pace ") && line.contains("timeout=true") {
++            TIMEOUTS.fetch_add(1, Relaxed);
++        } else if line.starts_with("set0 ") {
++            STALE.fetch_add(1, Relaxed);
++        } else if line.starts_with("submit end ") {
++            if line.contains("met_free=true") { FREES.fetch_add(1, Relaxed); }
++            let calls = SUBMITS.fetch_add(1, Relaxed) + 1;
++            if calls % 256 == 0 {
++                use std::io::Write;
++                let _ = writeln!(std::io::stderr(),
++                    "pixel-history submits={calls} timeouts={} stale_writes={} overlap_free={}",
++                    TIMEOUTS.load(Relaxed), STALE.load(Relaxed), FREES.load(Relaxed));
++            }
++        }
++        // stderr goes to gpu-host.log independently of Android's short logcat ring.
++        if line.starts_with("GPU trace") || line.starts_with("memory ")
++            || line.starts_with("withdraw ") || line.starts_with("retry ")
++            || line.contains("result=Err(") && !line.contains("TIMEOUT")
++        {
++            use std::io::Write;
++            let _ = writeln!(std::io::stderr(), "pixel-history {line}");
++        }
++        if let Ok(line) = std::ffi::CString::new(line) {
+             // SAFETY: both terminated strings live through the call.
+             unsafe { __android_log_write(4, c"iDroidGPU".as_ptr(), line.as_ptr()) };
+         }
+     }
+ 
+     let pixel = matches_property(c"ro.product.model", b"Pixel 10 Pro");
++    options.submit_experiment = match (pixel, std::env::var("IDROID_GPU_EXPERIMENT").as_deref()) {
++        (true, Ok("1")) => 1,
++        (true, Ok("2")) => 2,
++        (true, Ok("3")) => 3,
++        _ => 0,
++    };
+     let mode = std::env::var_os("IDROID_GPU_PACE");
+     options.pace_after_oom = pixel && mode.as_ref().is_some_and(|v| v == "1");
+     options.pace_continuously = pixel && mode.as_ref().is_some_and(|v| v == "2");
+@@ -5938,6 +5972,6 @@ fn install_pixel_trace(options: &mut rt::DeviceOptions) {
+         }
+     {
+         rt::install_gpu_trace(write);
+-        write(format_args!("GPU trace enabled pace={}", u8::from(options.pace_after_oom) + 2 * u8::from(options.pace_continuously)));
++        write(format_args!("GPU trace enabled experiment={} pace={}", options.submit_experiment, u8::from(options.pace_after_oom) + 2 * u8::from(options.pace_continuously)));
+     }
+ }

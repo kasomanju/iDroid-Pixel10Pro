@@ -34,17 +34,37 @@ for activity in ("SetupActivity.java", "MainActivity.java"):
     edit(java / activity, "UpdateCheck.onLaunch(this);", "// Diagnostic build.")
 
 edit(java / "Gpu.java", "final class Gpu {", '''final class Gpu {
+    static Probe composition(Context c, Device device, Probe detected) {
+        if (device == Device.PHONE && "Pixel 10 Pro".equals(android.os.Build.MODEL)
+                && (detected == Probe.YES || detected == Probe.EXPERIMENTAL)
+                && c.getSharedPreferences("panel", Context.MODE_PRIVATE).getBoolean("pixelCpuCompose", false))
+            return Probe.APPS;
+        return detected;
+    }
+
+    static int experiment(Context c) {
+        if (!"Pixel 10 Pro".equals(android.os.Build.MODEL)) return 0;
+        int mode = c.getSharedPreferences("panel", Context.MODE_PRIVATE).getInt("pixelSubmitTest", 0);
+        return mode >= 0 && mode <= 3 ? mode : 0;
+    }
+
     static int paceMode(Context c) {
         if (!"Pixel 10 Pro".equals(android.os.Build.MODEL)) return 0;
         android.content.SharedPreferences prefs = c.getSharedPreferences("panel", Context.MODE_PRIVATE);
         int mode = prefs.getInt("gpuPaceMode", prefs.getBoolean("gpuPace", false) ? 1 : 0);
         return mode >= 0 && mode <= 2 ? mode : 0;
     }''')
+# Use the existing APPS route for wallpaper snapshots and the backboardd exclusion.
+# Keep the actual driver attempt and its application rendering flags unchanged.
+for prefix in ("Probe probe = ", "return "):
+    edit(java / "Gpu.java", prefix + "a.effectiveProbe(device, home, log, from);",
+         prefix + "composition(c, device, a.effectiveProbe(device, home, log, from));")
 edit(java / "Gpu.java", "cmd.addAll(hostFlags(home));", '''cmd.addAll(hostFlags(home));
                 boolean trace = "Pixel 10 Pro".equals(android.os.Build.MODEL)
                         && c.getSharedPreferences("panel", Context.MODE_PRIVATE).getBoolean("gpuTrace", false);
                 Collections.addAll(cmd, "--env", "IDROID_GPU_TRACE=" + (trace ? "1" : "0"),
-                        "--env", "IDROID_GPU_PACE=" + paceMode(c));''')
+                        "--env", "IDROID_GPU_PACE=" + paceMode(c),
+                        "--env", "IDROID_GPU_EXPERIMENT=" + experiment(c));''')
 row = "g = group(getString(R.string.settings_developer_diagnostics));"
 edit(java / "SettingsActivity.java", row, row + '''
         if ("Pixel 10 Pro".equals(android.os.Build.MODEL)) {
@@ -60,6 +80,17 @@ edit(java / "SettingsActivity.java", row, row + '''
                         prefs.edit().putInt("gpuPaceMode", which).apply();
                         render();
                     }));
+            ui.switchRow(g, getString(R.string.pixel_compose), getString(R.string.pixel_compose_detail),
+                    prefs.getBoolean("pixelCpuCompose", false),
+                    (button, checked) -> prefs.edit().putBoolean("pixelCpuCompose", checked).apply());
+            String[] tests = getResources().getStringArray(R.array.pixel_tests);
+            int selectedTest = Gpu.experiment(this);
+            String testTitle = getString(R.string.pixel_test_title);
+            row(g, testTitle, tests[selectedTest], v ->
+                    ui.choose(testTitle, tests, selectedTest, which -> {
+                        prefs.edit().putInt("pixelSubmitTest", which).apply();
+                        render();
+                    }));
             ui.footer(g, getString(R.string.pixel_gpu_pace_detail));
         }''')
 for suffix, title, detail in [
@@ -71,8 +102,19 @@ for suffix, title, detail in [
         if suffix == "-ja" else
         ("GPU compatibility (experimental)", "Standard", "Stability first", "Standard paces after a GPU memory error. Stability first paces from startup. Applies on next guest boot.")
     )
+    compose, compose_detail, test_title, pools, stale = (
+        ("画面合成をCPUで実行", "iPhoneのbackboarddのみGPU対象から外し、アプリのGPU描画を維持します。次回起動時に反映されます。",
+         "Vulkan比較実験", "コマンドプール再利用停止", "古いバッファ参照を消去")
+        if suffix == "-ja" else
+        ("CPU composition", "Exclude only backboardd on iPhone and retain app GPU rendering. Applies on next boot.",
+         "Vulkan experiment", "Fresh command pools", "Clear stale buffer bindings")
+    )
     (app / f"res/values{suffix}/pixel_gpu.xml").write_text(f"""<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
 <resources>
+    <string name="pixel_compose">{compose}</string>
+    <string name="pixel_compose_detail">{compose_detail}</string>
+    <string name="pixel_test_title">{test_title}</string>
+    <string-array name="pixel_tests"><item>OFF</item><item>vkQueueSubmit</item><item>{pools}</item><item>{stale}</item></string-array>
     <string name="pixel_gpu_trace">{title}</string>
     <string name="pixel_gpu_detail">{detail}</string>
     <string-array name="pixel_gpu_modes"><item>OFF</item><item>{standard}</item><item>{stability}</item></string-array>
