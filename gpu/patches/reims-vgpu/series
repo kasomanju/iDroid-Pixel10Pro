@@ -66,3 +66,4 @@ reims-vgpu-support-continuous-progress-pacing-in-dia.patch
 Android-select-Pixel-GPU-experiment-and-retain-spars.patch
 Android-select-Pixel-OOM-or-pipeline-experiment-and-.patch
 Android-select-Pixel-pipeline-trials-and-count-creat.patch
+Android-select-four-pair-and-barrier-trials-with-bou.patch

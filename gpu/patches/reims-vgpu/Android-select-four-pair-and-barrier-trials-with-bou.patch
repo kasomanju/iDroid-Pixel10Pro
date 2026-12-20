@@ -1,0 +1,53 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: iDroid Diagnostics <diagnostics@example.invalid>
+Date: Sun, 20 Dec 2026 20:05:31 +0900
+Subject: [PATCH] Android: select four-pair and barrier trials with bounded
+ flight history
+
+Allow each trial and their combination on the target phone. Only create a new private history file for detailed diagnostics.
+
+Upstream-Status: Inappropriate [iDroid diagnostic experiments]
+Signed-off-by: iDroid Diagnostics <diagnostics@example.invalid>
+---
+ crates/reims-vgpu-vulkan/src/rt_platform/device.rs | 14 +++++++++++++-
+ 1 file changed, 13 insertions(+), 1 deletion(-)
+
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/device.rs b/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
+index 23b5039a396c8a4257d0f62bd91745d7c84b9225..3d67362487743c4557c2b17a30a07cd490fa4225 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
+@@ -5972,7 +5972,7 @@ fn install_pixel_trace(options: &mut rt::DeviceOptions) {
+         // stderr goes to gpu-host.log independently of Android's short logcat ring.
+         let compact = COMPACT.load(Relaxed);
+         if line.starts_with("GPU trace") || line.starts_with("memory ")
+-            || line.starts_with("pipeline ") || line.starts_with("batch ") || line.starts_with("bypass ") || line.starts_with("sync fd export failed")
++            || line.starts_with("pipeline ") || line.starts_with("batch ") || line.starts_with("local dependency ") || line.starts_with("bypass ") || line.starts_with("sync fd export failed")
+             || line.starts_with("budget ") || line.starts_with("resources ") || line.starts_with("heap ")
+             || line.starts_with("withdraw ") || line.starts_with("retry ")
+             || line.contains("result=Err(") && !line.contains("TIMEOUT")
+@@ -5998,6 +5998,9 @@ fn install_pixel_trace(options: &mut rt::DeviceOptions) {
+         (true, Ok("4")) => 4,
+         (true, Ok("6")) => 6,
+         (true, Ok("7")) => 7,
++        (true, Ok("8")) => 8,
++        (true, Ok("9")) => 9,
++        (true, Ok("10")) => 10,
+         (true, Ok("5")) => {
+             rt::cache_graphics_refusals();
+             5
+@@ -6017,6 +6020,15 @@ fn install_pixel_trace(options: &mut rt::DeviceOptions) {
+         COMPACT.store(compact, std::sync::atomic::Ordering::Relaxed);
+         if compact { rt::summary_trace(); }
+         rt::install_gpu_trace(write);
++        if !compact {
++            if let Some(path) = std::env::var_os("IDROID_GPU_FLIGHT") {
++                if let Ok(file) = std::fs::File::create_new(path) {
++                    rt::install_flight(file);
++                } else {
++                    eprintln!("pixel flight unavailable");
++                }
++            }
++        }
+         write(format_args!("GPU trace enabled compact={compact} experiment={} pace={}", options.submit_experiment, u8::from(options.pace_after_oom) + 2 * u8::from(options.pace_continuously)));
+     }
+ }

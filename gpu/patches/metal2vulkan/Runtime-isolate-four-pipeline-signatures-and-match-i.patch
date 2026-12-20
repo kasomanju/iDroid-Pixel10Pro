@@ -1,0 +1,274 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: iDroid Diagnostics <diagnostics@example.invalid>
+Date: Sun, 20 Dec 2026 20:05:31 +0900
+Subject: [PATCH] Runtime: isolate four pipeline signatures and match in-pass
+ barriers
+
+Preserve the feedback dependency and supply the local barrier with its own BY_REGION scope. Record a bounded submission history for detailed traces.
+
+Upstream-Status: Inappropriate [iDroid diagnostic experiments]
+Signed-off-by: iDroid Diagnostics <diagnostics@example.invalid>
+---
+ crates/metal2vulkan-runtime/src/flight.rs     | 69 +++++++++++++++++++
+ crates/metal2vulkan-runtime/src/lib.rs        |  4 ++
+ crates/metal2vulkan-runtime/src/record.rs     |  2 +
+ crates/metal2vulkan-runtime/src/render.rs     | 35 +++++++++-
+ .../src/render_encoder.rs                     | 15 ++++
+ .../metal2vulkan-runtime/src/render_pass.rs   | 12 ++++
+ crates/metal2vulkan-runtime/src/submit.rs     |  2 +
+ crates/metal2vulkan-runtime/src/tests/mod.rs  | 15 ++++
+ 8 files changed, 152 insertions(+), 2 deletions(-)
+ create mode 100644 crates/metal2vulkan-runtime/src/flight.rs
+
+diff --git a/crates/metal2vulkan-runtime/src/flight.rs b/crates/metal2vulkan-runtime/src/flight.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..47c5f076317a58729efae3ee8d0d91e090e81208
+--- /dev/null
++++ b/crates/metal2vulkan-runtime/src/flight.rs
+@@ -0,0 +1,69 @@
++// SPDX-License-Identifier: GPL-2.0-or-later OR LGPL-3.0-or-later
++//! Bounded metadata for the last recorded draw of each submitted primary buffer.
++use ash::vk;
++use std::{collections::HashMap, fs::File, os::unix::fs::FileExt, sync::{Mutex, OnceLock}};
++
++#[derive(Default, Clone, Copy)]
++pub(crate) struct Draw {
++    pub ids: [(u64, u32); 2],
++    pub size: [u32; 2],
++    pub format: i32,
++    pub samples: u32,
++    pub pass: bool,
++    pub resolve: bool,
++    pub inputs: bool,
++    pub feedback: bool,
++}
++
++#[derive(Default, Clone, Copy)]
++pub(crate) struct State {
++    pub draw: Option<Draw>,
++    pub barriers: u32,
++}
++
++struct Ring {
++    file: File,
++    entries: HashMap<vk::CommandBuffer, State>,
++    next: u64,
++}
++static RING: OnceLock<Mutex<Ring>> = OnceLock::new();
++
++/// Register a fresh diagnostic file once per host.
++pub fn install_flight(file: File) {
++    let _ = RING.set(Mutex::new(Ring { file, entries: HashMap::new(), next: 0 }));
++}
++
++pub(crate) fn update(cmd: vk::CommandBuffer, f: impl FnOnce(&mut State)) {
++    if let Some(mut r) = RING.get().and_then(|r| r.lock().ok()) {
++        if r.entries.len() >= 4096 && !r.entries.contains_key(&cmd) {
++            r.entries.clear();
++        }
++        f(r.entries.entry(cmd).or_default());
++    }
++}
++
++pub(crate) fn before(part: &[crate::submit::Staged]) {
++    let Some(mut r) = RING.get().and_then(|r| r.lock().ok()) else { return };
++    let ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
++        .unwrap_or_default().as_millis();
++    let group = r.next;
++    for stage in part {
++        let state = stage.command.and_then(|c| r.entries.get(&c.command_buffer)).copied().unwrap_or_default();
++        let draw = state.draw.unwrap_or_default();
++        let [(a,x),(b,y)] = draw.ids;
++        let line = format!("n={} group={group} ms={ms} segment={:?} seq={:?} waits={} signal={:?} moves={} draw={} ids={a:016x}#{x}+{b:016x}#{y} size={:?} format={} samples={} pass={} resolve={} inputs={} feedback={} pixel_barriers={}",
++            r.next, stage.segment, stage.seq, stage.waits.len(), stage.signals.last().map(|s| s.value),
++            stage.moves.len(), state.draw.is_some(), draw.size, draw.format, draw.samples,
++            draw.pass, draw.resolve, draw.inputs, draw.feedback, state.barriers);
++        let _ = slot(&r.file, r.next, &line);
++        r.next = r.next.wrapping_add(1);
++    }
++}
++
++pub(crate) fn slot(file: &File, n: u64, line: &str) -> std::io::Result<()> {
++    let mut bytes = [b' '; 384];
++    let len = line.len().min(383);
++    bytes[..len].copy_from_slice(&line.as_bytes()[..len]);
++    bytes[383] = 10;
++    file.write_all_at(&bytes, (n % 256) * 384)
++}
+diff --git a/crates/metal2vulkan-runtime/src/lib.rs b/crates/metal2vulkan-runtime/src/lib.rs
+index 3dd12f55b9c67190d36cef5e2397a95fb907f25f..4db9344cca0b3aa6557d5d7d9e2966831f6e1442 100644
+--- a/crates/metal2vulkan-runtime/src/lib.rs
++++ b/crates/metal2vulkan-runtime/src/lib.rs
+@@ -125,6 +125,10 @@ mod shadow;
+ mod stage;
+ mod staging;
+ mod submit;
++#[cfg(any(target_os = "android", all(test, target_os = "linux")))]
++mod flight;
++#[cfg(target_os = "android")]
++pub use flight::install_flight;
+ mod submit_calls;
+ mod surface;
+ #[cfg(test)]
+diff --git a/crates/metal2vulkan-runtime/src/record.rs b/crates/metal2vulkan-runtime/src/record.rs
+index bfcef73f753f61b50d7fb2c36ee7e9c60ec30ac9..d82e17ef42751460da3e2866eecc6ad7733ac80a 100644
+--- a/crates/metal2vulkan-runtime/src/record.rs
++++ b/crates/metal2vulkan-runtime/src/record.rs
+@@ -88,6 +88,8 @@ impl Recorder {
+         // SAFETY: the buffer is in its initial state: allocated now or reset with its pool.
+         unsafe { device.begin_command_buffer(buffer, begin) }
+             .map_err(Error::vulkan("vkBeginCommandBuffer"))?;
++        #[cfg(any(target_os = "android", all(test, target_os = "linux")))]
++        crate::flight::update(buffer, |s| *s = Default::default());
+         Ok(buffer)
+     }
+ }
+diff --git a/crates/metal2vulkan-runtime/src/render.rs b/crates/metal2vulkan-runtime/src/render.rs
+index f304674128d15fcb50d87f799ab0ae466f812f5c..6f88849981493462cfbdbc8f62c6e19932fb7bb8 100644
+--- a/crates/metal2vulkan-runtime/src/render.rs
++++ b/crates/metal2vulkan-runtime/src/render.rs
+@@ -532,7 +532,7 @@ const DYNAMIC: [vk::DynamicState; 17] = [
+ /// What one render pipeline content compiles to, shared by every state of it and held by the
+ /// device's map of contents until the map forgets it.
+ pub(crate) struct RenderCompiled {
+-    shader_ids: [(u64, u32); 2],
++    pub(crate) shader_ids: [(u64, u32); 2],
+     core: Arc<Core>,
+     /// On a device without the attachment feedback loop, the render pass object of the own inputs
+     /// form of the content's attachment formats and samples that its `VkPipeline`s of
+@@ -3809,7 +3809,14 @@ impl RenderCompiled {
+             && matches!((fixed.colors.as_slice(), fixed.depth, fixed.stencil),
+                 ([vk::Format::B8G8R8A8_UNORM], vk::Format::UNDEFINED, vk::Format::UNDEFINED)
+                 | ([vk::Format::B8G8R8A8_SRGB], vk::Format::D32_SFLOAT_S8_UINT, vk::Format::D32_SFLOAT_S8_UINT));
+-        let action = pipeline_trial(core.work.experiment, candidate, self.shader_ids);
++        let action = match core.work.experiment {
++            8 | 10 if candidate && info.flags.is_empty() => {
++                let plain = matches!(self.blends_of(inputs), [b] if b.blend_enable == vk::FALSE
++                    && b.color_write_mask == vk::ColorComponentFlags::RGBA);
++                if plain && known_pair(self.shader_ids, fixed.colors[0]) { 7 } else { 0 }
++            }
++            mode => pipeline_trial(mode, candidate, self.shader_ids),
++        };
+         if action == 6 {
+             info.flags |= vk::PipelineCreateFlags::DISABLE_OPTIMIZATION;
+             gpu_trace!("pipeline hint ids={:x?}", self.shader_ids);
+@@ -4545,3 +4552,27 @@ fn pixel_pipeline_trials() {
+     assert_eq!(shader_profile(&[0; 6]), "malformed");
+     assert!(shader_profile(&[0,0,0,0,0, 2<<16|17,1, 3<<16|22,3,16]).contains("caps=[1] floats=[16]"));
+ }
++
++// The caller has already checked the corresponding depth/stencil, topology,
++// dynamic rendering, stage set, blend state and four-sample attachment class.
++fn known_pair(ids: [(u64, u32); 2], format: vk::Format) -> bool {
++    const A: u64 = 0xc86bd252cb76ad6d;
++    const B: u64 = 0xe629fdd70d870f26;
++    matches!((ids, format),
++        ([(A, 149), (A, 151)] | [(A, 200), (A, 201)] | [(A, 202), (A, 203)], vk::Format::B8G8R8A8_SRGB)
++        | ([(B, 4), (B, 9)], vk::Format::B8G8R8A8_UNORM))
++}
++
++#[test]
++fn pixel_pipeline_trials_exact_formats() {
++    let a = 0xc86bd252cb76ad6d;
++    let b = 0xe629fdd70d870f26;
++    for (x, y) in [(149,151), (200,201), (202,203)] {
++        let ids = [(a,x), (a,y)];
++        assert!(known_pair(ids, vk::Format::B8G8R8A8_SRGB));
++        assert!(!known_pair(ids, vk::Format::B8G8R8A8_UNORM));
++    }
++    assert!(known_pair([(b,4),(b,9)], vk::Format::B8G8R8A8_UNORM));
++    assert!(!known_pair([(b,4),(b,9)], vk::Format::B8G8R8A8_SRGB));
++    assert!(!known_pair([(b,4),(a,9)], vk::Format::B8G8R8A8_UNORM));
++}
+diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
+index 7f217a22139d03c2f61f9337e2ea6ced260ec199..9a6fa17d5927a5c7dd7cb773e2bbce1b84ac7ae6 100644
+--- a/crates/metal2vulkan-runtime/src/render_encoder.rs
++++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
+@@ -3339,6 +3339,8 @@ impl RenderCommandEncoder {
+         // feedback layout; Vulkan's feedback loop lets a barrier inside the rendering order its
+         // writes before a read other than as an attachment ("Synchronization Options").
+         unsafe { core.device.cmd_pipeline_barrier2(self.command, &dependency) };
++        #[cfg(any(target_os = "android", all(test, target_os = "linux")))]
++        crate::flight::update(self.command, |s| s.barriers = s.barriers.saturating_add(1));
+         building.count(Metric::OtherBarriers);
+         building.count(Metric::InPassBarriers);
+         self.pixel_owed = false;
+@@ -4941,6 +4943,19 @@ impl RenderCommandEncoder {
+             }));
+         }
+         let pipeline = compiled.pipeline(topology, self.raster, words, own_inputs)?;
++        #[cfg(any(target_os = "android", all(test, target_os = "linux")))]
++        crate::flight::update(self.command, |s| {
++            s.draw = Some(crate::flight::Draw {
++                ids: compiled.shader_ids,
++                size: self.pass.reach,
++                format: self.pass.formats.as_slice().first().map_or(0, |f| f.as_raw()),
++                samples: self.pass.samples.as_raw(),
++                pass: self.pass.objects.is_some(),
++                resolve: self.pass.resolving,
++                inputs: own_inputs,
++                feedback: looped,
++            });
++        });
+         let discards = compiled.discards();
+         let writes_memory = draws.writes_memory;
+         // Only extend the split run past ordinary colour draws. Other draws (including
+diff --git a/crates/metal2vulkan-runtime/src/render_pass.rs b/crates/metal2vulkan-runtime/src/render_pass.rs
+index 209076ed67414fc20172aecdcb80de6ca22e16a3..9d82162c5155d5ba92fc39d0a4135c221f995c7f 100644
+--- a/crates/metal2vulkan-runtime/src/render_pass.rs
++++ b/crates/metal2vulkan-runtime/src/render_pass.rs
+@@ -375,6 +375,18 @@ impl Shape {
+                 .dependency_flags(dep_flags)],
+             None => Vec::new(),
+         };
++        // Keep the feedback-loop dependency for attachment aliasing. Also describe
++        // the exact BY_REGION-only barrier recorded by pixel_ordered. Both dependency
++        // scopes are identical, including the active subpass on two-subpass passes.
++        if cfg!(test) || matches!(core.work.experiment, 9 | 10) {
++            if let Some(mut local) = dependencies.first().copied() {
++                if local.dependency_flags.contains(vk::DependencyFlags::FEEDBACK_LOOP_EXT) {
++                    local.dependency_flags = vk::DependencyFlags::BY_REGION;
++                    dependencies.push(local);
++                    gpu_trace!("local dependency subpass={active}");
++                }
++            }
++        }
+         if two_subpasses {
+             let mut src_stage = vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT;
+             let mut dst_stage = vk::PipelineStageFlags::FRAGMENT_SHADER
+diff --git a/crates/metal2vulkan-runtime/src/submit.rs b/crates/metal2vulkan-runtime/src/submit.rs
+index 3cb9bfbb6aad26222c17b12adc61ee658c5b2638..3328806cdcfcf413207994da4781676ad69e4797 100644
+--- a/crates/metal2vulkan-runtime/src/submit.rs
++++ b/crates/metal2vulkan-runtime/src/submit.rs
+@@ -4412,6 +4412,8 @@ fn call(
+             }
+         }
+     }
++    #[cfg(any(target_os = "android", all(test, target_os = "linux")))]
++    crate::flight::before(part);
+     gpu_detail!("submit begin queue={queue:?} fence={fence:?} last={last} legacy={} during_free={}",
+         core.work.experiment == 1 && legacy_compatible(&merged), call.entered_in_free());
+     let result = match failed {
+diff --git a/crates/metal2vulkan-runtime/src/tests/mod.rs b/crates/metal2vulkan-runtime/src/tests/mod.rs
+index bf8ea0fe38ec5be5b2eed8917042617f5d8c529d..6a63f4691d275fd311717c256a56ac426a751b7a 100644
+--- a/crates/metal2vulkan-runtime/src/tests/mod.rs
++++ b/crates/metal2vulkan-runtime/src/tests/mod.rs
+@@ -417,3 +417,18 @@ pub(crate) fn devices_of_the_cfgs_kind(
+         })
+         .collect()
+ }
++
++#[cfg(target_os = "linux")]
++#[test]
++fn pixel_flight_wrap() {
++    use crate::flight::slot;
++    use std::{fs::File, io::Read};
++    let path = std::env::temp_dir().join(format!("m2v-flight-{}", std::process::id()));
++    let mut f = File::options().read(true).write(true).create_new(true).open(&path).unwrap();
++    std::fs::remove_file(path).unwrap();
++    for i in 0..257 { slot(&f, i, &format!("n={i}")).unwrap(); }
++    let mut buf = String::new();
++    f.read_to_string(&mut buf).unwrap();
++    assert_eq!(buf.len(), 384 * 256);
++    assert_eq!(buf.lines().next().unwrap().trim(), "n=256");
++}

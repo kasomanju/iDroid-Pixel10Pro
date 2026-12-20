@@ -45,7 +45,7 @@ edit(java / "Gpu.java", "final class Gpu {", '''final class Gpu {
     static int experiment(Context c) {
         if (!"Pixel 10 Pro".equals(android.os.Build.MODEL)) return 0;
         int mode = c.getSharedPreferences("panel", Context.MODE_PRIVATE).getInt("pixelSubmitTest", 0);
-        return mode >= 0 && mode <= 7 ? mode : 0;
+        return mode >= 0 && mode <= 10 ? mode : 0;
     }
 
     static int paceMode(Context c) {
@@ -92,6 +92,15 @@ edit(java / "Gpu.java", "            log.delete();\n            boolean prepDone
                             : "gpu-host.previous." + (i - 1) + ".log");
                     if (newer.length() > 0 && !newer.renameTo(older)) Log.w(TAG, "GPU history rotation failed");
                 }
+                for (int i = 5; i >= 1; --i) {
+                    File ring = new File(home, i == 1 ? "gpu-flight.log" : "gpu-flight." + (i - 1) + ".log");
+                    File older = new File(home, "gpu-flight." + i + ".log");
+                    if (ring.exists()) {
+                        if (!ring.renameTo(older)) Log.w(TAG, "GPU flight rotation failed");
+                    } else if (older.exists() && !older.delete()) {
+                        Log.w(TAG, "GPU flight history cleanup failed");
+                    }
+                }
                 File previous = new File(home, "gpu-host.previous.log");
                 if (!log.renameTo(previous)) Log.w(TAG, "GPU log rotation failed, appending");
             } else {
@@ -103,6 +112,8 @@ edit(java / "Gpu.java", "cmd.addAll(hostFlags(home));", '''cmd.addAll(hostFlags(
                         && c.getSharedPreferences("panel", Context.MODE_PRIVATE).getBoolean("gpuTrace", false);
                 boolean summary = trace && c.getSharedPreferences("panel", Context.MODE_PRIVATE)
                         .getBoolean("gpuSummary", false);
+                if (trace && !summary) Collections.addAll(cmd, "--env",
+                        "IDROID_GPU_FLIGHT=" + new File(home, "gpu-flight.log").getAbsolutePath());
                 Collections.addAll(cmd, "--env", "IDROID_GPU_SUMMARY=" + (summary ? "1" : "0"),
                         "--env", "IDROID_GPU_TRACE=" + (trace ? "1" : "0"),
                         "--env", "IDROID_GPU_PACE=" + paceMode(c),
@@ -154,6 +165,8 @@ for suffix, title, detail in [
         ("CPU composition", "Exclude only backboardd on iPhone and retain app GPU rendering. Applies on next boot.",
          "Vulkan experiment", "Fresh command pools", "Clear stale buffer bindings")
     )
+    trials = ("既知の4組を生成前に拒否（描画欠落の可能性）", "RenderPassのバリア依存関係を追加", "既知の4組の拒否＋バリア修正") if suffix == "-ja" else (
+        "Reject four known pairs (may affect visuals)", "Add RenderPass barrier dependency", "Reject four pairs and add barrier dependency")
     hint = "4×MSAAで最適化の無効化を要求" if suffix == "-ja" else "Request no optimization for matching 4x MSAA"
     avoid = "既知の2組を生成前に拒否（描画欠落の可能性）" if suffix == "-ja" else "Reject two known shader pairs (may affect visuals)"
     cache = "失敗したパイプライン生成の反復を抑制" if suffix == "-ja" else "Cache pipeline refusals"
@@ -167,7 +180,7 @@ for suffix, title, detail in [
     <string name="pixel_compose">{compose}</string>
     <string name="pixel_compose_detail">{compose_detail}</string>
     <string name="pixel_test_title">{test_title}</string>
-    <string-array name="pixel_tests"><item>OFF</item><item>vkQueueSubmit</item><item>{pools}</item><item>{stale}</item><item>{bypass}</item><item>{cache}</item><item>{hint}</item><item>{avoid}</item></string-array>
+    <string-array name="pixel_tests"><item>OFF</item><item>vkQueueSubmit</item><item>{pools}</item><item>{stale}</item><item>{bypass}</item><item>{cache}</item><item>{hint}</item><item>{avoid}</item><item>{trials[0]}</item><item>{trials[1]}</item><item>{trials[2]}</item></string-array>
     <string name="pixel_summary">{summary}</string>
     <string name="pixel_summary_detail">{summary_detail}</string>
     <string name="pixel_gpu_trace">{title}</string>
@@ -180,7 +193,7 @@ for suffix, title, detail in [
 
 # Use the existing bounded logcat reader. Capture the trace before collecting other logs.
 logs = java / "LogShare.java"
-edit(logs, '"gpu-host.log", "gpu-probe.log"', '"gpu-host.log", "gpu-host.previous.log", "gpu-host.previous.2.log", "gpu-host.previous.3.log", "gpu-host.previous.4.log", "gpu-host.previous.5.log", "gpu-probe.log"')
+edit(logs, '"gpu-host.log", "gpu-probe.log"', '"gpu-host.log", "gpu-host.previous.log", "gpu-host.previous.2.log", "gpu-host.previous.3.log", "gpu-host.previous.4.log", "gpu-host.previous.5.log", "gpu-flight.log", "gpu-flight.1.log", "gpu-flight.2.log", "gpu-flight.3.log", "gpu-flight.4.log", "gpu-flight.5.log", "gpu-probe.log"')
 edit(logs, "logcat(out);", 'logcat(out, "logcat.txt");')
 edit(logs, "File home = Kernel.home(c);\n            text(out,", '''File home = Kernel.home(c);
             logcat(out, "gpu-trace.txt", "iDroidGPU:I", "*:S");
