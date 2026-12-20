@@ -1,0 +1,78 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: iDroid Diagnostics <diagnostics@example.invalid>
+Date: Sun, 20 Dec 2026 18:55:45 +0900
+Subject: [PATCH] Android: select Pixel pipeline trials and count creation
+ outcomes
+
+Keep experiments scoped to the diagnostic handset and retain sampled summaries across logcat rollover.
+
+Upstream-Status: Inappropriate [iDroid diagnostic experiments]
+Signed-off-by: iDroid Diagnostics <diagnostics@example.invalid>
+---
+ .../src/rt_platform/device.rs                 | 34 +++++++++++++++++--
+ 1 file changed, 31 insertions(+), 3 deletions(-)
+
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/device.rs b/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
+index 9ecd5d72de4a1ec6ef413e3b89c1f3634b3e51c6..23b5039a396c8a4257d0f62bd91745d7c84b9225 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
+@@ -5929,6 +5929,31 @@ fn install_pixel_trace(options: &mut rt::DeviceOptions) {
+         static TIMEOUTS: AtomicU64 = AtomicU64::new(0);
+         static STALE: AtomicU64 = AtomicU64::new(0);
+         static FREES: AtomicU64 = AtomicU64::new(0);
++        static ABORTS: AtomicU64 = AtomicU64::new(0);
++        static HITS: AtomicU64 = AtomicU64::new(0);
++        static AVOIDED: AtomicU64 = AtomicU64::new(0);
++        static HINTS: AtomicU64 = AtomicU64::new(0);
++        let mut line = line;
++        if line.starts_with("pipeline ") {
++            let counter = if line.starts_with("pipeline signal ") && line.contains("signal=6 ") {
++                Some(&ABORTS)
++            } else if line == "pipeline hit" {
++                Some(&HITS)
++            } else if line.starts_with("pipeline avoided ") {
++                Some(&AVOIDED)
++            } else if line.starts_with("pipeline hint ") {
++                Some(&HINTS)
++            } else {
++                None
++            };
++            if let Some(counter) = counter {
++                let count = counter.fetch_add(1, Relaxed) + 1;
++                if !std::ptr::eq(counter, &ABORTS) && count > 16 && !count.is_power_of_two() {
++                    return;
++                }
++                line.push_str(&format!(" count={count}"));
++            }
++        }
+         if line.starts_with("pace ") && line.contains("timeout=true") {
+             TIMEOUTS.fetch_add(1, Relaxed);
+         } else if line.starts_with("set0 ") {
+@@ -5939,14 +5964,15 @@ fn install_pixel_trace(options: &mut rt::DeviceOptions) {
+             if calls % 256 == 0 {
+                 use std::io::Write;
+                 let _ = writeln!(std::io::stderr(),
+-                    "pixel-history submits={calls} timeouts={} stale_writes={} overlap_free={}",
+-                    TIMEOUTS.load(Relaxed), STALE.load(Relaxed), FREES.load(Relaxed));
++                    "pixel-history submits={calls} timeouts={} stale_writes={} overlap_free={} aborts={} hits={} avoided={} hints={}",
++                    TIMEOUTS.load(Relaxed), STALE.load(Relaxed), FREES.load(Relaxed),
++                    ABORTS.load(Relaxed), HITS.load(Relaxed), AVOIDED.load(Relaxed), HINTS.load(Relaxed));
+             }
+         }
+         // stderr goes to gpu-host.log independently of Android's short logcat ring.
+         let compact = COMPACT.load(Relaxed);
+         if line.starts_with("GPU trace") || line.starts_with("memory ")
+-            || line.starts_with("pipeline cached ") || line.starts_with("bypass ") || line.starts_with("sync fd export failed")
++            || line.starts_with("pipeline ") || line.starts_with("batch ") || line.starts_with("bypass ") || line.starts_with("sync fd export failed")
+             || line.starts_with("budget ") || line.starts_with("resources ") || line.starts_with("heap ")
+             || line.starts_with("withdraw ") || line.starts_with("retry ")
+             || line.contains("result=Err(") && !line.contains("TIMEOUT")
+@@ -5970,6 +5996,8 @@ fn install_pixel_trace(options: &mut rt::DeviceOptions) {
+         (true, Ok("2")) => 2,
+         (true, Ok("3")) => 3,
+         (true, Ok("4")) => 4,
++        (true, Ok("6")) => 6,
++        (true, Ok("7")) => 7,
+         (true, Ok("5")) => {
+             rt::cache_graphics_refusals();
+             5

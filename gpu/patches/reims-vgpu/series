@@ -65,3 +65,4 @@ Android-opt-Pixel-10-Pro-into-submit-pacing-on-reque.patch
 reims-vgpu-support-continuous-progress-pacing-in-dia.patch
 Android-select-Pixel-GPU-experiment-and-retain-spars.patch
 Android-select-Pixel-OOM-or-pipeline-experiment-and-.patch
+Android-select-Pixel-pipeline-trials-and-count-creat.patch

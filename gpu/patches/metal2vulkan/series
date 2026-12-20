@@ -115,3 +115,4 @@ Runtime-log-progress-changes-and-snapshot-completion.patch
 metal2vulkan-support-continuous-progress-pacing-in-d.patch
 Runtime-isolate-submit-pool-and-descriptor-reuse-exp.patch
 Runtime-compare-first-OOM-withdrawal-and-pipeline-re.patch
+Runtime-isolate-multisample-pipeline-failures-before.patch
