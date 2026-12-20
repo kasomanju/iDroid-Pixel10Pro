@@ -45,7 +45,7 @@ edit(java / "Gpu.java", "final class Gpu {", '''final class Gpu {
     static int experiment(Context c) {
         if (!"Pixel 10 Pro".equals(android.os.Build.MODEL)) return 0;
         int mode = c.getSharedPreferences("panel", Context.MODE_PRIVATE).getInt("pixelSubmitTest", 0);
-        return mode >= 0 && mode <= 10 ? mode : 0;
+        return mode >= 0 && mode <= 11 ? mode : 0;
     }
 
     static int paceMode(Context c) {
@@ -165,6 +165,7 @@ for suffix, title, detail in [
         ("CPU composition", "Exclude only backboardd on iPhone and retain app GPU rendering. Applies on next boot.",
          "Vulkan experiment", "Fresh command pools", "Clear stale buffer bindings")
     )
+    combined = "既知の4組の拒否＋バリア修正＋初回OOMで再送信省略" if suffix == "-ja" else "Reject four pairs, add barrier dependency and skip first device OOM retry"
     trials = ("既知の4組を生成前に拒否（描画欠落の可能性）", "RenderPassのバリア依存関係を追加", "既知の4組の拒否＋バリア修正") if suffix == "-ja" else (
         "Reject four known pairs (may affect visuals)", "Add RenderPass barrier dependency", "Reject four pairs and add barrier dependency")
     hint = "4×MSAAで最適化の無効化を要求" if suffix == "-ja" else "Request no optimization for matching 4x MSAA"
@@ -180,7 +181,7 @@ for suffix, title, detail in [
     <string name="pixel_compose">{compose}</string>
     <string name="pixel_compose_detail">{compose_detail}</string>
     <string name="pixel_test_title">{test_title}</string>
-    <string-array name="pixel_tests"><item>OFF</item><item>vkQueueSubmit</item><item>{pools}</item><item>{stale}</item><item>{bypass}</item><item>{cache}</item><item>{hint}</item><item>{avoid}</item><item>{trials[0]}</item><item>{trials[1]}</item><item>{trials[2]}</item></string-array>
+    <string-array name="pixel_tests"><item>OFF</item><item>vkQueueSubmit</item><item>{pools}</item><item>{stale}</item><item>{bypass}</item><item>{cache}</item><item>{hint}</item><item>{avoid}</item><item>{trials[0]}</item><item>{trials[1]}</item><item>{trials[2]}</item><item>{combined}</item></string-array>
     <string name="pixel_summary">{summary}</string>
     <string name="pixel_summary_detail">{summary_detail}</string>
     <string name="pixel_gpu_trace">{title}</string>

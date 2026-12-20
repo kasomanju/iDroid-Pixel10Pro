@@ -1,0 +1,503 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: iDroid Diagnostics <diagnostics@example.invalid>
+Date: Sun, 20 Dec 2026 21:06:45 +0900
+Subject: [PATCH] Runtime: withdraw guest work on first device OOM in combined
+ trial
+
+Keep layout settlement and progress signals on the GPU. Trace each queue call, result and semaphore generation in bounded diagnostic history. Test forced failure and recovery.
+
+Upstream-Status: Inappropriate [iDroid diagnostic experiments]
+Signed-off-by: iDroid Diagnostics <diagnostics@example.invalid>
+---
+ crates/metal2vulkan-runtime/src/complete.rs   |   8 ++
+ crates/metal2vulkan-runtime/src/event.rs      |   5 +-
+ crates/metal2vulkan-runtime/src/flight.rs     | 112 +++++++++++++++---
+ crates/metal2vulkan-runtime/src/import.rs     |   2 +
+ crates/metal2vulkan-runtime/src/lib.rs        |  10 ++
+ crates/metal2vulkan-runtime/src/reaper.rs     |   2 +
+ crates/metal2vulkan-runtime/src/record.rs     |   2 +-
+ crates/metal2vulkan-runtime/src/release.rs    |   8 ++
+ crates/metal2vulkan-runtime/src/render.rs     |   2 +-
+ .../metal2vulkan-runtime/src/render_pass.rs   |   2 +-
+ crates/metal2vulkan-runtime/src/submit.rs     |  18 ++-
+ .../src/tests/failed_submits.rs               |  25 ++++
+ .../metal2vulkan-runtime/src/tests/labels.rs  |   1 +
+ crates/metal2vulkan-runtime/src/tests/mod.rs  |   8 +-
+ 14 files changed, 175 insertions(+), 30 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/complete.rs b/crates/metal2vulkan-runtime/src/complete.rs
+index 3965964bc8283e1b6ba4db9d55ecdb79e92cd6b1..8b83dbe7abd337baff8aa5a10fbe9a74953ee833 100644
+--- a/crates/metal2vulkan-runtime/src/complete.rs
++++ b/crates/metal2vulkan-runtime/src/complete.rs
+@@ -331,6 +331,8 @@ impl Done {
+         let progress = event::timeline(device)?;
+         let wake = event::timeline(device).inspect_err(|_| {
+             // SAFETY: the semaphore is unused.
++            #[cfg(any(target_os = "android", all(test, target_os = "linux")))]
++            crate::flight::retiring(progress);
+             unsafe { device.destroy_semaphore(progress, None) };
+         })?;
+         Ok(Done {
+@@ -479,7 +481,11 @@ impl Done {
+             if let Some(sync) = self.sync_wait.take() {
+                 device.destroy_fence(sync.fence, None);
+             }
++            #[cfg(any(target_os = "android", all(test, target_os = "linux")))]
++            crate::flight::retiring(self.progress);
+             device.destroy_semaphore(self.progress, None);
++            #[cfg(any(target_os = "android", all(test, target_os = "linux")))]
++            crate::flight::retiring(self.wake);
+             device.destroy_semaphore(self.wake, None);
+         }
+     }
+@@ -897,6 +903,8 @@ impl Recycle {
+         for semaphore in self.semaphores {
+             // SAFETY: the upload that waited for it retired: its wait completed, or its
+             // submission never went.
++            #[cfg(any(target_os = "android", all(test, target_os = "linux")))]
++            crate::flight::retiring(semaphore);
+             unsafe { core.device.destroy_semaphore(semaphore, None) };
+         }
+     }
+diff --git a/crates/metal2vulkan-runtime/src/event.rs b/crates/metal2vulkan-runtime/src/event.rs
+index b5597f306110397edf5bd99ac29663d59cb250cd..299b73376abdb75ce4775c90a93120827fcf7d00 100644
+--- a/crates/metal2vulkan-runtime/src/event.rs
++++ b/crates/metal2vulkan-runtime/src/event.rs
+@@ -150,7 +150,10 @@ pub(crate) fn timeline(device: &ash::Device) -> Result<vk::Semaphore, Error> {
+         .initial_value(0);
+     let info = vk::SemaphoreCreateInfo::default().push_next(&mut kind);
+     // SAFETY: the device is live, and timeline semaphores are in the floor.
+-    unsafe { device.create_semaphore(&info, None) }.map_err(Error::vulkan("vkCreateSemaphore"))
++    let sem = unsafe { device.create_semaphore(&info, None) }.map_err(Error::vulkan("vkCreateSemaphore"))?;
++    #[cfg(any(target_os = "android", all(test, target_os = "linux")))]
++    crate::flight::created(sem, "timeline");
++    Ok(sem)
+ }
+ 
+ impl Event {
+diff --git a/crates/metal2vulkan-runtime/src/flight.rs b/crates/metal2vulkan-runtime/src/flight.rs
+index 47c5f076317a58729efae3ee8d0d91e090e81208..61b06ba1bada919c04de8e92c745b3cffa406312 100644
+--- a/crates/metal2vulkan-runtime/src/flight.rs
++++ b/crates/metal2vulkan-runtime/src/flight.rs
+@@ -17,6 +17,7 @@ pub(crate) struct Draw {
+ 
+ #[derive(Default, Clone, Copy)]
+ pub(crate) struct State {
++    generation: u64,
+     pub draw: Option<Draw>,
+     pub barriers: u32,
+ }
+@@ -25,12 +26,16 @@ struct Ring {
+     file: File,
+     entries: HashMap<vk::CommandBuffer, State>,
+     next: u64,
++    generation: u64,
++    sems: HashMap<vk::Semaphore, (&'static str, u64, u64)>,
++    last_destroy: (u64, u128),
++    attempts: Option<(u64, usize, u32)>,
+ }
+ static RING: OnceLock<Mutex<Ring>> = OnceLock::new();
+ 
+ /// Register a fresh diagnostic file once per host.
+ pub fn install_flight(file: File) {
+-    let _ = RING.set(Mutex::new(Ring { file, entries: HashMap::new(), next: 0 }));
++    let _ = RING.set(Mutex::new(Ring { file, entries: HashMap::new(), next: 0, generation: 0, sems: HashMap::new(), last_destroy: (0,0), attempts: None }));
+ }
+ 
+ pub(crate) fn update(cmd: vk::CommandBuffer, f: impl FnOnce(&mut State)) {
+@@ -42,28 +47,103 @@ pub(crate) fn update(cmd: vk::CommandBuffer, f: impl FnOnce(&mut State)) {
+     }
+ }
+ 
+-pub(crate) fn before(part: &[crate::submit::Staged]) {
+-    let Some(mut r) = RING.get().and_then(|r| r.lock().ok()) else { return };
+-    let ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+-        .unwrap_or_default().as_millis();
++fn ms() -> u128 {
++    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
++        .unwrap_or_default().as_millis()
++}
++
++fn ring() -> Option<std::sync::MutexGuard<'static, Ring>> {
++    RING.get()?.lock().ok()
++}
++
++pub(crate) fn begin(cmd: vk::CommandBuffer) {
++    let Some(mut r) = ring() else { return };
++    r.generation += 1;
++    let generation = r.generation;
++    if r.entries.len() >= 4096 { r.entries.clear(); }
++    r.entries.insert(cmd, State { generation, ..Default::default() });
++}
++
++pub(crate) fn created(sem: vk::Semaphore, kind: &'static str) {
++    let Some(mut r) = ring() else { return };
++    r.generation += 1;
++    let generation = r.generation;
++    // Never confuse a recycled Vulkan handle with an older generation.
++    if r.sems.len() < 16384 || r.sems.contains_key(&sem) {
++        r.sems.insert(sem, (kind, generation, 0));
++    }
++}
++
++pub(crate) fn retiring(sem: vk::Semaphore) {
++    let Some(mut r) = ring() else { return };
++    if let Some((_, id, _)) = r.sems.remove(&sem) {
++        r.last_destroy = (id, ms());
++    }
++}
++
++impl Ring {
++    fn push(&mut self, line: &str) {
++        let _ = slot(&self.file, self.next, line);
++        self.next = self.next.wrapping_add(1);
++    }
++}
++
++// One ticket per actual driver call. A begin without an end is inconclusive.
++// Diagnostic IDs are local generations, never raw driver or guest pointers.
++pub(crate) fn before(part: &[crate::submit::Staged], key: (u64, usize, &str),
++    progress: vk::Semaphore, completed: u64, freeing: bool, fence: bool, infos: usize) -> Option<u64> {
++    use std::fmt::Write;
++    let mut r = ring()?;
++    let (batch, index, phase) = key;
++    let attempt = match r.attempts {
++        Some((b,i,n)) if (b,i) == (batch,index) => n + 1,
++        _ => 1,
++    };
++    r.attempts = Some((batch,index,attempt));
+     let group = r.next;
+-    for stage in part {
++    let time = ms();
++    for (at, stage) in part.iter().enumerate() {
+         let state = stage.command.and_then(|c| r.entries.get(&c.command_buffer)).copied().unwrap_or_default();
+         let draw = state.draw.unwrap_or_default();
+         let [(a,x),(b,y)] = draw.ids;
+-        let line = format!("n={} group={group} ms={ms} segment={:?} seq={:?} waits={} signal={:?} moves={} draw={} ids={a:016x}#{x}+{b:016x}#{y} size={:?} format={} samples={} pass={} resolve={} inputs={} feedback={} pixel_barriers={}",
+-            r.next, stage.segment, stage.seq, stage.waits.len(), stage.signals.last().map(|s| s.value),
+-            stage.moves.len(), state.draw.is_some(), draw.size, draw.format, draw.samples,
+-            draw.pass, draw.resolve, draw.inputs, draw.feedback, state.barriers);
+-        let _ = slot(&r.file, r.next, &line);
+-        r.next = r.next.wrapping_add(1);
++        let mut line = format!("n={} group={group} ms={time} batch={batch}.{index} phase={phase} attempt={attempt} part={at} infos={infos} completed={completed} free={freeing} fence={fence} last_destroy={:?} segment={:?} seq={:?} cmd_gen={} moves={} draw={} ids={a:016x}#{x}+{b:016x}#{y} size={:?} format={} samples={} pass={} resolve={} inputs={} feedback={} pixel_barriers={} waits={} signals={}",
++            r.next, r.last_destroy, stage.segment, stage.seq, state.generation, stage.moves.len(),
++            state.draw.is_some(), draw.size, draw.format, draw.samples, draw.pass, draw.resolve,
++            draw.inputs, draw.feedback, state.barriers, stage.waits.len(), stage.signals.len());
++        for (role, list) in [("W", &stage.waits), ("S", &stage.signals)] {
++            for op in list {
++                if line.len() > WIDTH - 110 {
++                    r.push(&line);
++                    line = format!("n={} group={group} part={at} sync_cont", r.next);
++                }
++                let (kind, id, uses) = match r.sems.get_mut(&op.semaphore) {
++                    Some(entry) => { entry.2 += 1; *entry }
++                    None => ("unknown", 0, 0),
++                };
++                let kind = if op.semaphore == progress { "progress" } else { kind };
++                let _ = write!(line, " {role}={kind}:{id}:{}:{uses}:{:x}", op.value, op.stage_mask.as_raw());
++            }
++        }
++        r.push(&line);
+     }
++    Some(group)
++}
++
++pub(crate) fn after(ticket: Option<u64>, result: Result<(), vk::Result>, completed: u64, met_free: bool) {
++    let Some(group) = ticket else { return };
++    let Some(mut r) = ring() else { return };
++    let line = format!("n={} group={group} ms={} end={result:?} completed={completed} met_free={met_free} last_destroy={:?}",
++        r.next, ms(), r.last_destroy);
++    r.push(&line);
+ }
+ 
++pub(crate) const WIDTH: usize = 640;
++pub(crate) const SLOTS: u64 = 768;
++
+ pub(crate) fn slot(file: &File, n: u64, line: &str) -> std::io::Result<()> {
+-    let mut bytes = [b' '; 384];
+-    let len = line.len().min(383);
++    let mut bytes = [b' '; WIDTH];
++    let len = line.len().min(WIDTH - 1);
+     bytes[..len].copy_from_slice(&line.as_bytes()[..len]);
+-    bytes[383] = 10;
+-    file.write_all_at(&bytes, (n % 256) * 384)
++    bytes[WIDTH - 1] = 10;
++    file.write_all_at(&bytes, (n % SLOTS) * WIDTH as u64)
+ }
+diff --git a/crates/metal2vulkan-runtime/src/import.rs b/crates/metal2vulkan-runtime/src/import.rs
+index ca411ff601705ba287c67f9af44d9ed5e8d3df0d..07631547f4f36ce087a8704c9b00c8229bc864f6 100644
+--- a/crates/metal2vulkan-runtime/src/import.rs
++++ b/crates/metal2vulkan-runtime/src/import.rs
+@@ -247,6 +247,8 @@ impl Imports {
+             .and_then(|sparse| sparse.timeline.get())
+         {
+             // SAFETY: the device is idle, and no wait or signal names the timeline.
++            #[cfg(any(target_os = "android", all(test, target_os = "linux")))]
++            crate::flight::retiring(timeline);
+             unsafe { device.destroy_semaphore(timeline, None) };
+         }
+     }
+diff --git a/crates/metal2vulkan-runtime/src/lib.rs b/crates/metal2vulkan-runtime/src/lib.rs
+index 4db9344cca0b3aa6557d5d7d9e2966831f6e1442..ef19048ed51d303344df269c1e7e80064b504ed4 100644
+--- a/crates/metal2vulkan-runtime/src/lib.rs
++++ b/crates/metal2vulkan-runtime/src/lib.rs
+@@ -129,6 +129,16 @@ mod submit;
+ mod flight;
+ #[cfg(target_os = "android")]
+ pub use flight::install_flight;
++
++/// Track consumer-owned binary presentation semaphore lifetimes in detailed traces.
++#[cfg(target_os = "android")]
++pub fn flight_present_semaphore(semaphore: ash::vk::Semaphore, created: bool) {
++    if created {
++        flight::created(semaphore, "binary_present");
++    } else {
++        flight::retiring(semaphore);
++    }
++}
+ mod submit_calls;
+ mod surface;
+ #[cfg(test)]
+diff --git a/crates/metal2vulkan-runtime/src/reaper.rs b/crates/metal2vulkan-runtime/src/reaper.rs
+index b8ef7797dfec95b165d8134f3d1a0a692329816a..e5eb6476675bd5c26fb8520026cc1e210459dbde 100644
+--- a/crates/metal2vulkan-runtime/src/reaper.rs
++++ b/crates/metal2vulkan-runtime/src/reaper.rs
+@@ -246,6 +246,8 @@ pub(crate) fn free(core: &Core, object: Free) {
+         Free::Semaphore(semaphore) => {
+             // SAFETY: no pending work names it: its event's last user, which held it until its
+             // work retired, is gone.
++            #[cfg(any(target_os = "android", all(test, target_os = "linux")))]
++            crate::flight::retiring(semaphore);
+             unsafe { device.destroy_semaphore(semaphore, None) };
+             core.counters.fall(Gauge::Events);
+         }
+diff --git a/crates/metal2vulkan-runtime/src/record.rs b/crates/metal2vulkan-runtime/src/record.rs
+index d82e17ef42751460da3e2866eecc6ad7733ac80a..f7997deef9a3fe7e9f2648d9ea243a7fc40c34ee 100644
+--- a/crates/metal2vulkan-runtime/src/record.rs
++++ b/crates/metal2vulkan-runtime/src/record.rs
+@@ -89,7 +89,7 @@ impl Recorder {
+         unsafe { device.begin_command_buffer(buffer, begin) }
+             .map_err(Error::vulkan("vkBeginCommandBuffer"))?;
+         #[cfg(any(target_os = "android", all(test, target_os = "linux")))]
+-        crate::flight::update(buffer, |s| *s = Default::default());
++        crate::flight::begin(buffer);
+         Ok(buffer)
+     }
+ }
+diff --git a/crates/metal2vulkan-runtime/src/release.rs b/crates/metal2vulkan-runtime/src/release.rs
+index c7d92dbd781942b4b16f7e8437699f3710a38a1a..79889d4ee4827f9fd2f3fcc4b161cb92aaa82f79 100644
+--- a/crates/metal2vulkan-runtime/src/release.rs
++++ b/crates/metal2vulkan-runtime/src/release.rs
+@@ -151,6 +151,8 @@ fn attempt(
+         call: "vkCreateSemaphore",
+         result,
+     })?;
++    #[cfg(any(target_os = "android", all(test, target_os = "linux")))]
++    crate::flight::created(semaphore, "binary_fd");
+     let info = vk::ImportSemaphoreFdInfoKHR::default()
+         .semaphore(semaphore)
+         .flags(vk::SemaphoreImportFlags::TEMPORARY)
+@@ -159,6 +161,8 @@ fn attempt(
+     #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+     if crate::record::fails(&core.fail_sync_file_imports) {
+         // SAFETY: the semaphore is unused.
++        #[cfg(any(target_os = "android", all(test, target_os = "linux")))]
++        crate::flight::retiring(semaphore);
+         unsafe { device.destroy_semaphore(semaphore, None) };
+         return Err(Error::Vulkan {
+             call: "vkImportSemaphoreFdKHR",
+@@ -171,6 +175,8 @@ fn attempt(
+     let imported = unsafe { sync_files.import_semaphore_fd(&info) };
+     imported.map(|()| semaphore).map_err(|result| {
+         // SAFETY: the semaphore is unused.
++        #[cfg(any(target_os = "android", all(test, target_os = "linux")))]
++        crate::flight::retiring(semaphore);
+         unsafe { device.destroy_semaphore(semaphore, None) };
+         Error::Vulkan {
+             call: "vkImportSemaphoreFdKHR",
+@@ -233,6 +239,8 @@ pub(crate) fn waits(
+ pub(crate) fn destroy(core: &Core, semaphores: &[vk::Semaphore]) {
+     for &semaphore in semaphores {
+         // SAFETY: the caller's.
++        #[cfg(any(target_os = "android", all(test, target_os = "linux")))]
++        crate::flight::retiring(semaphore);
+         unsafe { core.device.destroy_semaphore(semaphore, None) };
+     }
+ }
+diff --git a/crates/metal2vulkan-runtime/src/render.rs b/crates/metal2vulkan-runtime/src/render.rs
+index 6f88849981493462cfbdbc8f62c6e19932fb7bb8..0e643540733aadb33548c10338b98f1ba084e774 100644
+--- a/crates/metal2vulkan-runtime/src/render.rs
++++ b/crates/metal2vulkan-runtime/src/render.rs
+@@ -3810,7 +3810,7 @@ impl RenderCompiled {
+                 ([vk::Format::B8G8R8A8_UNORM], vk::Format::UNDEFINED, vk::Format::UNDEFINED)
+                 | ([vk::Format::B8G8R8A8_SRGB], vk::Format::D32_SFLOAT_S8_UINT, vk::Format::D32_SFLOAT_S8_UINT));
+         let action = match core.work.experiment {
+-            8 | 10 if candidate && info.flags.is_empty() => {
++            8 | 10 | 11 if candidate && info.flags.is_empty() => {
+                 let plain = matches!(self.blends_of(inputs), [b] if b.blend_enable == vk::FALSE
+                     && b.color_write_mask == vk::ColorComponentFlags::RGBA);
+                 if plain && known_pair(self.shader_ids, fixed.colors[0]) { 7 } else { 0 }
+diff --git a/crates/metal2vulkan-runtime/src/render_pass.rs b/crates/metal2vulkan-runtime/src/render_pass.rs
+index 9d82162c5155d5ba92fc39d0a4135c221f995c7f..ec2566fac899ae95105746f2e3f7fca79579bf69 100644
+--- a/crates/metal2vulkan-runtime/src/render_pass.rs
++++ b/crates/metal2vulkan-runtime/src/render_pass.rs
+@@ -378,7 +378,7 @@ impl Shape {
+         // Keep the feedback-loop dependency for attachment aliasing. Also describe
+         // the exact BY_REGION-only barrier recorded by pixel_ordered. Both dependency
+         // scopes are identical, including the active subpass on two-subpass passes.
+-        if cfg!(test) || matches!(core.work.experiment, 9 | 10) {
++        if cfg!(test) || matches!(core.work.experiment, 9 | 10 | 11) {
+             if let Some(mut local) = dependencies.first().copied() {
+                 if local.dependency_flags.contains(vk::DependencyFlags::FEEDBACK_LOOP_EXT) {
+                     local.dependency_flags = vk::DependencyFlags::BY_REGION;
+diff --git a/crates/metal2vulkan-runtime/src/submit.rs b/crates/metal2vulkan-runtime/src/submit.rs
+index 3328806cdcfcf413207994da4781676ad69e4797..67b79b753f35d68f78c7b10ed3d82e771cb9f3e5 100644
+--- a/crates/metal2vulkan-runtime/src/submit.rs
++++ b/crates/metal2vulkan-runtime/src/submit.rs
+@@ -4119,13 +4119,13 @@ fn submit(
+             CallError::WaitLost => DeviceLoss::of("vkWaitSemaphores")(vk::Result::ERROR_DEVICE_LOST),
+             CallError::Drain(result) => DeviceLoss::of("vkQueueWaitIdle")(result),
+         };
+-        match calls(core, &queue, &parts, 0) {
++        match calls(core, &queue, &parts, 0, value, "initial") {
+             Ok(used) => sync_used = used,
+             Err((_, err)) if !err.short_of_memory() => ok = Err(lost(err)),
+             Err((from, _failure)) => {
+                 // Only a failed submit leaves all its inputs untouched. A drain error
+                 // or a runtime-only part cannot be recovered by dropping guest work.
+-                let bypass = core.work.experiment == 4
++                let bypass = matches!(core.work.experiment, 4 | 11)
+                     && matches!(_failure, CallError::Submit(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY, _))
+                     && parts[from].1.iter().any(|s| s.seq.is_some() && s.command.is_some());
+                 if !bypass {
+@@ -4168,7 +4168,7 @@ fn submit(
+                         Err((from, _failure))
+                     }
+                 } else {
+-                    calls(core, &queue, &parts, from)
++                    calls(core, &queue, &parts, from, value, "retry")
+                 };
+                 match retry {
+                     Ok(used) => sync_used = used,
+@@ -4186,7 +4186,7 @@ fn submit(
+                         uploads.extend(settles);
+                         queue = lock(&core.queue);
+                         if ok.is_ok() {
+-                            match calls(core, &queue, &parts, from) {
++                            match calls(core, &queue, &parts, from, value, "withdraw") {
+                                 Ok(used) => sync_used = used,
+                                 Err((_, err)) => ok = Err(lost(err)),
+                             }
+@@ -4300,11 +4300,13 @@ fn calls(
+     queue: &vk::Queue,
+     parts: &[(u64, Vec<Staged>)],
+     from: usize,
++    batch: u64,
++    phase: &str,
+ ) -> Result<bool, (usize, CallError)> {
+     let mut sync_used = false;
+     for (at, (_, part)) in parts.iter().enumerate().skip(from) {
+         let last = at + 1 == parts.len();
+-        sync_used = call(core, queue, part, last)
++        sync_used = call(core, queue, part, last, (batch, at, phase))
+             .map_err(|(result, timed)| (at, CallError::Submit(result, timed)))?;
+         if part.last().is_some_and(|staged| staged.drain_after) {
+             // SAFETY: The queue lock spans both the submit and the drain.
+@@ -4338,6 +4340,7 @@ fn call(
+     queue: &vk::Queue,
+     part: &[Staged],
+     last: bool,
++    _attempt: (u64, usize, &str),
+ ) -> Result<bool, (vk::Result, Timed)> {
+     let merged = infos(part);
+     let infos: Vec<vk::SubmitInfo2<'_>> = merged
+@@ -4413,7 +4416,8 @@ fn call(
+         }
+     }
+     #[cfg(any(target_os = "android", all(test, target_os = "linux")))]
+-    crate::flight::before(part);
++    let ticket = crate::flight::before(part, _attempt, core.done.progress, core.done.completed(),
++        call.entered_in_free(), fence != vk::Fence::null(), merged.len());
+     gpu_detail!("submit begin queue={queue:?} fence={fence:?} last={last} legacy={} during_free={}",
+         core.work.experiment == 1 && legacy_compatible(&merged), call.entered_in_free());
+     let result = match failed {
+@@ -4433,6 +4437,8 @@ fn call(
+     gpu_trace!("submit end queue={queue:?} result={result:?} met_free={}", call.met_free());
+     core.counters.submit_call(nanos);
+     let met_free = call.met_free();
++    #[cfg(any(target_os = "android", all(test, target_os = "linux")))]
++    crate::flight::after(ticket, result, core.done.completed(), met_free);
+     if met_free {
+         if !call.entered_in_free() {
+             core.counters.count(Metric::SubmissionsDuringFrees);
+diff --git a/crates/metal2vulkan-runtime/src/tests/failed_submits.rs b/crates/metal2vulkan-runtime/src/tests/failed_submits.rs
+index de7469eec6a0df590bd5b62c3753e3b64087db24..18ff9c50fac9d69967e4f41b8b68da120891e6dc 100644
+--- a/crates/metal2vulkan-runtime/src/tests/failed_submits.rs
++++ b/crates/metal2vulkan-runtime/src/tests/failed_submits.rs
+@@ -110,6 +110,31 @@ fn first_device_oom_withdraws_without_retrying_guest_commands() {
+     );
+ }
+ 
++#[test]
++fn combined_trial_withdraws_first_device_oom() {
++    // In a dedicated test process also verify the trace at the driver boundary.
++    #[cfg(target_os = "linux")]
++    let trace = std::env::var_os("M2V_TEST_FLIGHT");
++    #[cfg(target_os = "linux")]
++    if let Some(path) = &trace {
++        crate::flight::install_flight(std::fs::File::create_new(path).unwrap());
++    }
++    crate::tests::command::on_device::each_device_with(
++        Label::FailedSubmitCombined,
++        || crate::DeviceOptions { submit_experiment: 11, ..Default::default() },
++        |name, _, device| check_withdrawal(name, device, 0),
++    );
++    #[cfg(target_os = "linux")]
++    if let Some(path) = trace {
++        let text = std::fs::read_to_string(path).unwrap();
++        assert!(text.contains("phase=initial attempt=1"));
++        assert!(text.contains("end=Err(ERROR_OUT_OF_DEVICE_MEMORY)"));
++        assert!(text.contains("phase=withdraw attempt=2"));
++        assert!(text.contains("end=Ok(())"));
++        assert!(!text.contains("phase=retry"));
++    }
++}
++
+ fn check_withdrawal(name: &str, device: Device, retries: u64) {
+     let mut arena = Arena::new(&device);
+     let (target, later_target) = (arena.buffer(), arena.buffer());
+diff --git a/crates/metal2vulkan-runtime/src/tests/labels.rs b/crates/metal2vulkan-runtime/src/tests/labels.rs
+index 03d201b7ca6ea911782b5a08794f492f981cc86a..539a83c50ebb17587534a7edd852e3fd271e0aa9 100644
+--- a/crates/metal2vulkan-runtime/src/tests/labels.rs
++++ b/crates/metal2vulkan-runtime/src/tests/labels.rs
+@@ -476,6 +476,7 @@ labels! {
+     FailedRecordWrittenEndTwice = "failed_record_written_end_twice",
+     FailedRestoreWait = "failed_restore_wait",
+     FailedSubmitApart = "failed_submit_apart",
++    FailedSubmitCombined = "failed_submit_combined",
+     FailedSubmitFirst = "failed_submit_first",
+     FailedSubmitHeap = "failed_submit_heap",
+     FailedSubmitRetried = "failed_submit_retried",
+diff --git a/crates/metal2vulkan-runtime/src/tests/mod.rs b/crates/metal2vulkan-runtime/src/tests/mod.rs
+index 6a63f4691d275fd311717c256a56ac426a751b7a..2878e9964653bd94bc0199946454406380031df0 100644
+--- a/crates/metal2vulkan-runtime/src/tests/mod.rs
++++ b/crates/metal2vulkan-runtime/src/tests/mod.rs
+@@ -421,14 +421,14 @@ pub(crate) fn devices_of_the_cfgs_kind(
+ #[cfg(target_os = "linux")]
+ #[test]
+ fn pixel_flight_wrap() {
+-    use crate::flight::slot;
++    use crate::flight::{slot, WIDTH, SLOTS};
+     use std::{fs::File, io::Read};
+     let path = std::env::temp_dir().join(format!("m2v-flight-{}", std::process::id()));
+     let mut f = File::options().read(true).write(true).create_new(true).open(&path).unwrap();
+     std::fs::remove_file(path).unwrap();
+-    for i in 0..257 { slot(&f, i, &format!("n={i}")).unwrap(); }
++    for i in 0..=SLOTS { slot(&f, i, &format!("n={i}")).unwrap(); }
+     let mut buf = String::new();
+     f.read_to_string(&mut buf).unwrap();
+-    assert_eq!(buf.len(), 384 * 256);
+-    assert_eq!(buf.lines().next().unwrap().trim(), "n=256");
++    assert_eq!(buf.len(), WIDTH * SLOTS as usize);
++    assert_eq!(buf.lines().next().unwrap().trim(), format!("n={SLOTS}"));
+ }

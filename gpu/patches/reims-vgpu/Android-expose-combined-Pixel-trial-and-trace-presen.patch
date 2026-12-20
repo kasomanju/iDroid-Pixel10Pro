@@ -1,0 +1,58 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: iDroid Diagnostics <diagnostics@example.invalid>
+Date: Sun, 20 Dec 2026 21:06:46 +0900
+Subject: [PATCH] Android: expose combined Pixel trial and trace present
+ semaphore lifetime
+
+Keep the previous trials intact and tag consumer-owned synchronization objects for trace comparisons.
+
+Upstream-Status: Inappropriate [iDroid diagnostic experiments]
+Signed-off-by: iDroid Diagnostics <diagnostics@example.invalid>
+---
+ crates/reims-vgpu-vulkan/src/rt_platform/device.rs    | 1 +
+ crates/reims-vgpu-vulkan/src/rt_platform/swapchain.rs | 6 ++++++
+ 2 files changed, 7 insertions(+)
+
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/device.rs b/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
+index 3d67362487743c4557c2b17a30a07cd490fa4225..12e2aa735e0ca23427c923c45adbe5bbd248cb57 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
+@@ -6001,6 +6001,7 @@ fn install_pixel_trace(options: &mut rt::DeviceOptions) {
+         (true, Ok("8")) => 8,
+         (true, Ok("9")) => 9,
+         (true, Ok("10")) => 10,
++        (true, Ok("11")) => 11,
+         (true, Ok("5")) => {
+             rt::cache_graphics_refusals();
+             5
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/swapchain.rs b/crates/reims-vgpu-vulkan/src/rt_platform/swapchain.rs
+index 5dc54463e6a71ab99d41bd9f2433d5a660a76d33..09359df221da3f0ba6d080111d24b2bec2a7c4b0 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/swapchain.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/swapchain.rs
+@@ -1204,6 +1204,8 @@ impl RtSwapchain {
+         // textures are gone: nothing uses its semaphores or images any more.
+         unsafe {
+             for semaphore in semaphores {
++                #[cfg(target_os = "android")]
++                rt::flight_present_semaphore(semaphore, false);
+                 self.vk.destroy_semaphore(semaphore, None);
+             }
+             self.swapchain_api.destroy_swapchain(raw, None);
+@@ -1323,6 +1325,8 @@ impl RtSwapchain {
+             let semaphores: Vec<vk::Semaphore> = images.iter().map(|i| i.ready).collect();
+             drop(images);
+             for semaphore in semaphores {
++                #[cfg(target_os = "android")]
++                rt::flight_present_semaphore(semaphore, false);
+                 // SAFETY: no frame used the semaphore.
+                 unsafe { self.vk.destroy_semaphore(semaphore, None) };
+             }
+@@ -1366,6 +1370,8 @@ impl RtSwapchain {
+                     return Err(undo(images, refused("vkCreateSemaphore", e)));
+                 }
+             };
++            #[cfg(target_os = "android")]
++            rt::flight_present_semaphore(ready, true);
+             images.push(Image {
+                 texture,
+                 ready,
